@@ -341,10 +341,7 @@ def _check_magic_numbers(ctx: FileContext, func_node: ast.FunctionDef | ast.Asyn
     if ctx.layer not in MAGIC_FREE_LAYERS:
         return []
     offenders = [n for n in _iter_own_scope(func_node) if _is_magic_number(n)]
-    return [
-        f"{ctx.rel}:{getattr(n, 'lineno', func_node.lineno)} magic number in '{func_node.name}'"
-        for n in offenders
-    ]
+    return [f"{ctx.rel}:{getattr(n, 'lineno', func_node.lineno)} magic number in '{func_node.name}'" for n in offenders]
 
 
 def _is_any_reference(node: ast.AST) -> bool:
@@ -454,11 +451,7 @@ def _is_weak_not_none_assert(node: ast.Assert) -> bool:
 
 
 def _tautology_errors(ctx: FileContext, fn_name: str, asserts: list[ast.Assert]) -> list[str]:
-    return [
-        f"{ctx.rel}:{a.lineno} tautological assert in '{fn_name}'"
-        for a in asserts
-        if _is_tautological_assert(a)
-    ]
+    return [f"{ctx.rel}:{a.lineno} tautological assert in '{fn_name}'" for a in asserts if _is_tautological_assert(a)]
 
 
 def _all_asserts_weak(asserts: list[ast.Assert]) -> bool:
@@ -467,9 +460,7 @@ def _all_asserts_weak(asserts: list[ast.Assert]) -> bool:
     return all(_is_weak_not_none_assert(a) for a in asserts)
 
 
-def _weak_sole_assert_errors(
-    ctx: FileContext, fn_name: str, asserts: list[ast.Assert], raises: int
-) -> list[str]:
+def _weak_sole_assert_errors(ctx: FileContext, fn_name: str, asserts: list[ast.Assert], raises: int) -> list[str]:
     if raises > 0:
         return []
     if _all_asserts_weak(asserts):
@@ -477,9 +468,7 @@ def _weak_sole_assert_errors(
     return []
 
 
-def _check_assert_quality(
-    ctx: FileContext, fn_name: str, asserts: list[ast.Assert], raises: int
-) -> list[str]:
+def _check_assert_quality(ctx: FileContext, fn_name: str, asserts: list[ast.Assert], raises: int) -> list[str]:
     if not asserts and raises == 0:
         return [f"{ctx.rel}:1 empty test '{fn_name}' lacks assert or pytest.raises"]
     return _tautology_errors(ctx, fn_name, asserts) + _weak_sole_assert_errors(ctx, fn_name, asserts, raises)
