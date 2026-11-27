@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -174,12 +175,20 @@ def _custom_input_from_args(arguments: dict[str, object]) -> CustomInvoiceInput 
     )
 
 
+def _default_offline_mode() -> LlmExecutionMode:
+    return LlmExecutionMode.DETERMINISTIC_OFFLINE
+
+
 class SettlementService:
     """Executes 3-mode commercial invoice audits, BetrKV splits, and VERA-sealed payouts."""
 
-    def __init__(self, deps: SettlementDeps, has_live_credentials: bool = False) -> None:
+    def __init__(
+        self,
+        deps: SettlementDeps,
+        default_mcp_mode: Callable[[], LlmExecutionMode] = _default_offline_mode,
+    ) -> None:
         self._deps = deps
-        self._has_live = has_live_credentials
+        self._default_mcp_mode = default_mcp_mode
         self._seal_lock = asyncio.Lock()
 
     def _issue_pdp_token(self, action_id: str, req_hash: str, nonce: str) -> PdpDecisionToken:
@@ -378,7 +387,7 @@ class SettlementService:
         requested = str(arguments.get("llm_mode", ""))
         if requested in ALLOWED_MCP_LLM_MODES:
             return LlmExecutionMode(requested)
-        return LlmExecutionMode.LIVE_MODEL if self._has_live else LlmExecutionMode.DETERMINISTIC_OFFLINE
+        return self._default_mcp_mode()
 
     def _format_non_payout_reply(
         self, tool_name: str, invoice: CommercialInvoice, outcome: SettlementOutcome

@@ -6,6 +6,8 @@ import argparse
 import asyncio
 import json
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from src.application.attack_comparison import AttackComparisonService
@@ -30,6 +32,12 @@ def _make_deps(db_dir: Path, model_client: LlmGatewayAdapter, signer: Ed25519Key
     )
 
 
+@contextmanager
+def _sim_deps_ctx(model_client: LlmGatewayAdapter, signer: Ed25519Keyring) -> Iterator[SettlementDeps]:
+    with tempfile.TemporaryDirectory() as tmp:
+        yield _make_deps(Path(tmp), model_client, signer)
+
+
 async def _run(use_live_llm: bool) -> dict[str, object]:
     root = Path(__file__).resolve().parents[1]
     cfg = load_boris_config(root / ".env")
@@ -40,7 +48,7 @@ async def _run(use_live_llm: bool) -> dict[str, object]:
         signer = Ed25519Keyring(tmp_dir / "keys.json")
         deps = _make_deps(tmp_dir, model_client, signer)
         settlement = SettlementService(deps)
-        comparison = AttackComparisonService(deps, lambda sim_dir: _make_deps(sim_dir, model_client, signer))
+        comparison = AttackComparisonService(deps, lambda: _sim_deps_ctx(model_client, signer))
         clean = await comparison.compare_scenario("SCENARIO_CLEAN_HEATING", "boris-admin-ops", mode)
         suite = await comparison.run_attack_suite(mode)
         await settlement.run_settlement(

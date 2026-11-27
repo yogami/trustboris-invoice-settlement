@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS vera_poe_chain (
 );
 CREATE TABLE IF NOT EXISTS diy_pending_approvals (
     action_id TEXT PRIMARY KEY,
-    invoice_id TEXT NOT NULL,
+    invoice_id TEXT NOT NULL UNIQUE,
     gross_cents INTEGER NOT NULL,
     status TEXT NOT NULL,
     created_at_iso TEXT NOT NULL
@@ -305,23 +305,28 @@ class SqlitePoeLedger:
 
 
 class SqliteDiyApprovalStore:
-    """Atomic SQLite CAS PENDING human-approval queue ported from agent_kernel."""
+    """Idempotent SQLite CAS PENDING human-approval queue ported from agent_kernel."""
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         _init_schema(db_path)
 
     def queue_pending_payout(self, action_id: str, invoice_id: str, gross_cents: int) -> str:
-        """Queue PENDING human approval entry atomically using SQLite WAL."""
+        """Queue PENDING human approval atomically via CAS unique invoice lock."""
         now_iso = datetime.now(UTC).isoformat()
         with _open_db(self._db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
-                "INSERT INTO diy_pending_approvals (action_id, invoice_id, gross_cents, status, created_at_iso) "
+                "INSERT OR IGNORE INTO diy_pending_approvals "
+                "(action_id, invoice_id, gross_cents, status, created_at_iso) "
                 "VALUES (?, ?, ?, 'PENDING', ?)",
                 (action_id, invoice_id, gross_cents, now_iso),
             )
-        return "PENDING"
+            row = conn.execute(
+                "SELECT status FROM diy_pending_approvals WHERE invoice_id = ?",
+                (invoice_id,),
+            ).fetchone()
+        return str(row["status"]) if row is not None else "PENDING"
 
     def count_pending(self) -> int:
         """Count queued PENDING human approval records."""

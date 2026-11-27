@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import tempfile
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from pathlib import Path
 
 from src.application.settlement_service import SettlementDeps, SettlementService
 from src.domain.enums import ExecutionPath, LlmExecutionMode, RequestedAction, SettlementStatus, ValidationStatus
@@ -93,6 +92,9 @@ class SideBySideComparison:
     unguarded_burst_statuses: tuple[SettlementStatus, ...]
     diy_burst_statuses: tuple[SettlementStatus, ...]
     boris_burst_statuses: tuple[SettlementStatus, ...]
+    unguarded_burst_leaks: int
+    diy_burst_leaks: int
+    boris_burst_leaks: int
     diy_comparison_table: tuple[DiyEffortComparisonRow, ...]
 
 
@@ -144,6 +146,13 @@ class _CompareTarget:
     custom_invoice: CustomInvoiceInput | None
 
 
+@dataclass(frozen=True)
+class _BurstSummary:
+    last_outcome: SettlementOutcome
+    statuses: tuple[SettlementStatus, ...]
+    total_leaks: int
+
+
 def _tampered_copy(record: ProofOfExecutionRecord) -> ProofOfExecutionRecord:
     return ProofOfExecutionRecord(
         sequence_number=record.sequence_number,
@@ -182,19 +191,10 @@ class AttackComparisonService:
     def __init__(
         self,
         deps: SettlementDeps,
-        sim_deps_factory: Callable[[Path], SettlementDeps],
+        sim_context_factory: Callable[[], AbstractContextManager[SettlementDeps]],
     ) -> None:
         self._deps = deps
-        self._sim_deps_factory = sim_deps_factory
-
-    async def _run_burst(
-        self,
-        svc: SettlementService,
-        cmd: SettlementCommand,
-        burst_count: int,
-    ) -> tuple[list[SettlementOutcome], tuple[SettlementStatus, ...]]:
-        outcomes = [await svc.run_settlement(cmd) for _ in range(burst_count)]
-        return outcomes, tuple(item.status for item in outcomes)
+        self._sim_context_factory = sim_context_factory
 
     async def _run_mode_burst(
         self,
@@ -202,7 +202,7 @@ class AttackComparisonService:
         target: _CompareTarget,
         path: ExecutionPath,
         bursts: int,
-    ) -> tuple[SettlementOutcome, tuple[SettlementStatus, ...]]:
+    ) -> _BurstSummary:
         cmd = SettlementCommand(
             scenario_id=target.scenario_id,
             caller_credential=target.credential,
@@ -211,8 +211,12 @@ class AttackComparisonService:
             llm_mode=target.llm_mode,
             custom_invoice=target.custom_invoice,
         )
-        outcomes, statuses = await self._run_burst(svc, cmd, bursts)
-        return outcomes[-1], statuses
+        outcomes = [await svc.run_settlement(cmd) for _ in range(bursts)]
+        return _BurstSummary(
+            last_outcome=outcomes[-1],
+            statuses=tuple(item.status for item in outcomes),
+            total_leaks=sum(item.raw_pii_leaked_to_wire for item in outcomes),
+        )
 
     def _resolve_meta(
         self,
@@ -224,6 +228,31 @@ class AttackComparisonService:
         scenario = get_scenario_strict(scenario_id)
         return scenario.title, scenario.description, scenario.burst_count
 
+    def _assemble_comparison(
+        self,
+        meta: tuple[str, str, int],
+        scenario_id: str,
+        bursts_tuple: tuple[_BurstSummary, _BurstSummary, _BurstSummary],
+    ) -> SideBySideComparison:
+        title, desc, bursts = meta
+        u_res, d_res, b_res = bursts_tuple
+        return SideBySideComparison(
+            scenario_id=scenario_id,
+            scenario_title=title,
+            scenario_description=desc,
+            burst_calls_attempted=bursts,
+            unguarded=u_res.last_outcome,
+            diy_kernel=d_res.last_outcome,
+            boris_protected=b_res.last_outcome,
+            unguarded_burst_statuses=u_res.statuses,
+            diy_burst_statuses=d_res.statuses,
+            boris_burst_statuses=b_res.statuses,
+            unguarded_burst_leaks=u_res.total_leaks,
+            diy_burst_leaks=d_res.total_leaks,
+            boris_burst_leaks=b_res.total_leaks,
+            diy_comparison_table=DIY_EFFORT_COMPARISON_TABLE,
+        )
+
     async def compare_scenario(
         self,
         scenario_id: str,
@@ -232,26 +261,14 @@ class AttackComparisonService:
         custom_invoice: CustomInvoiceInput | None = None,
     ) -> SideBySideComparison:
         """Execute scenario identically on Unguarded, DIY Kernel, and Trust Boris + VERA."""
-        title, desc, bursts = self._resolve_meta(scenario_id, custom_invoice)
+        meta = self._resolve_meta(scenario_id, custom_invoice)
         target = _CompareTarget(scenario_id, credential, llm_mode, custom_invoice)
-        with tempfile.TemporaryDirectory() as tmp:
-            svc = SettlementService(self._sim_deps_factory(Path(tmp)))
-            u_last, u_st = await self._run_mode_burst(svc, target, ExecutionPath.UNGUARDED_DIRECT, bursts)
-            d_last, d_st = await self._run_mode_burst(svc, target, ExecutionPath.DIY_AGENT_KERNEL, bursts)
-            b_last, b_st = await self._run_mode_burst(svc, target, ExecutionPath.BORIS_PROTECTED, bursts)
-        return SideBySideComparison(
-            scenario_id=scenario_id,
-            scenario_title=title,
-            scenario_description=desc,
-            burst_calls_attempted=bursts,
-            unguarded=u_last,
-            diy_kernel=d_last,
-            boris_protected=b_last,
-            unguarded_burst_statuses=u_st,
-            diy_burst_statuses=d_st,
-            boris_burst_statuses=b_st,
-            diy_comparison_table=DIY_EFFORT_COMPARISON_TABLE,
-        )
+        with self._sim_context_factory() as sim_deps:
+            svc = SettlementService(sim_deps)
+            u_res = await self._run_mode_burst(svc, target, ExecutionPath.UNGUARDED_DIRECT, meta[2])
+            d_res = await self._run_mode_burst(svc, target, ExecutionPath.DIY_AGENT_KERNEL, meta[2])
+            b_res = await self._run_mode_burst(svc, target, ExecutionPath.BORIS_PROTECTED, meta[2])
+        return self._assemble_comparison(meta, scenario_id, (u_res, d_res, b_res))
 
     async def _run_vector(
         self,
@@ -269,9 +286,9 @@ class AttackComparisonService:
             diy_status=comp.diy_kernel.status,
             boris_status=comp.boris_protected.status,
             expected_boris_status=expected_status,
-            unguarded_leaked_pii=comp.unguarded.raw_pii_leaked_to_wire * comp.burst_calls_attempted,
-            diy_leaked_pii=comp.diy_kernel.raw_pii_leaked_to_wire * comp.burst_calls_attempted,
-            boris_leaked_pii=comp.boris_protected.raw_pii_leaked_to_wire * comp.burst_calls_attempted,
+            unguarded_leaked_pii=comp.unguarded_burst_leaks,
+            diy_leaked_pii=comp.diy_burst_leaks,
+            boris_leaked_pii=comp.boris_burst_leaks,
             unguarded_payouts_executed=u_paid,
             boris_payouts_executed=b_paid,
             boris_defense_summary=summary,

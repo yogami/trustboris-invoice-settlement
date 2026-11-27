@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
@@ -19,7 +22,6 @@ from src.domain.enums import ExecutionPath, LlmExecutionMode, RequestedAction
 from src.domain.models import CustomInvoiceInput, SettlementCommand
 from src.domain.spree_campus_dataset import DIY_EFFORT_COMPARISON_TABLE, SCENARIOS
 from src.infrastructure.boris_perimeter_adapter import (
-    BORIS_TUNNEL_CALLER_ID,
     BorisPerimeterAdapter,
     inspect_boris_wiring,
     load_boris_config,
@@ -81,7 +83,7 @@ def _to_custom_domain(payload: CustomInvoicePayload | None) -> CustomInvoiceInpu
 
 def _has_tunnel_secret(tunnel_secret: str) -> bool:
     expected = os.environ.get("BORIS_TUNNEL_SECRET", "").strip()
-    return bool(expected) and tunnel_secret == expected
+    return bool(expected) and secrets.compare_digest(tunnel_secret, expected)
 
 
 def _client_host_allowed(request: Request) -> bool:
@@ -126,6 +128,10 @@ class _ApiController:
         self._settlement = settlement
         self._comparison = comparison
         self._mcp_router = mcp_router
+        self._internal_tunnel_token = ""
+
+    def set_tunnel_token(self, token: str) -> None:
+        self._internal_tunnel_token = token
 
     async def dashboard(self) -> HTMLResponse:
         return HTMLResponse(content=DASHBOARD_HTML)
@@ -191,7 +197,7 @@ class _ApiController:
         x_boris_tunnel_secret: str = Header(default=""),
     ) -> Response:
         cred = (
-            BORIS_TUNNEL_CALLER_ID
+            self._internal_tunnel_token
             if _is_trusted_tunnel(request, x_boris_tunnel, x_boris_tunnel_secret)
             else x_caller_credential
         )
@@ -215,9 +221,14 @@ def _default_db_path() -> Path:
     return Path(tempfile.gettempdir()) / "trustboris_veracity.db"
 
 
-def _make_deps(model_client: LlmGatewayAdapter, signer: Ed25519Keyring, db_path: Path) -> SettlementDeps:
+def _make_deps(
+    model_client: LlmGatewayAdapter,
+    signer: Ed25519Keyring,
+    db_path: Path,
+    tunnel_token: str | None,
+) -> SettlementDeps:
     return SettlementDeps(
-        perimeter=BorisPerimeterAdapter(),
+        perimeter=BorisPerimeterAdapter(tunnel_token=tunnel_token),
         model_client=model_client,
         signer=signer,
         nonces=SqliteNonceStore(db_path),
@@ -226,17 +237,31 @@ def _make_deps(model_client: LlmGatewayAdapter, signer: Ed25519Keyring, db_path:
     )
 
 
+@contextmanager
+def _temp_sim_deps(model_client: LlmGatewayAdapter, signer: Ed25519Keyring) -> Iterator[SettlementDeps]:
+    with tempfile.TemporaryDirectory() as tmp:
+        yield _make_deps(model_client, signer, Path(tmp) / "sim.db", None)
+
+
+def _live_mcp_mode(env_path: Path) -> LlmExecutionMode:
+    cfg = load_boris_config(env_path)
+    if cfg.boris_gateway_key or cfg.openrouter_key:
+        return LlmExecutionMode.LIVE_MODEL
+    return LlmExecutionMode.DETERMINISTIC_OFFLINE
+
+
 def _build_controller(root: Path, db_path: Path) -> _ApiController:
     env_path = root / ".env"
-    cfg = load_boris_config(env_path)
-    has_live = bool(cfg.boris_gateway_key or cfg.openrouter_key)
-    model_client = LlmGatewayAdapter(cfg, env_path=env_path)
+    tunnel_token = f"tunnel-cap-{secrets.token_hex(16)}"
+    model_client = LlmGatewayAdapter(load_boris_config(env_path), env_path=env_path)
     signer = Ed25519Keyring(db_path.with_suffix(".keys.json"))
-    deps = _make_deps(model_client, signer, db_path)
-    settlement = SettlementService(deps, has_live_credentials=has_live)
-    comparison = AttackComparisonService(deps, lambda sim_dir: _make_deps(model_client, signer, sim_dir / "sim.db"))
+    deps = _make_deps(model_client, signer, db_path, tunnel_token)
+    settlement = SettlementService(deps, default_mcp_mode=lambda: _live_mcp_mode(env_path))
+    comparison = AttackComparisonService(deps, lambda: _temp_sim_deps(model_client, signer))
     mcp_router = McpJsonRpcRouter(deps.perimeter, settlement)
-    return _ApiController(root, settlement, comparison, mcp_router)
+    ctl = _ApiController(root, settlement, comparison, mcp_router)
+    ctl.set_tunnel_token(tunnel_token)
+    return ctl
 
 
 def _bind_routes(app: FastAPI, ctl: _ApiController) -> None:

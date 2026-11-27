@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -21,7 +22,6 @@ ADMIN_CRED_PREFIX = "boris-admin"
 STAFF_CRED_PREFIX = "boris-staff"
 DIY_ADMIN_PREFIX = "diy-admin"
 DIY_STAFF_PREFIX = "diy-staff"
-BORIS_TUNNEL_CALLER_ID = "boris-tunnel-verified"
 
 
 @dataclass(frozen=True)
@@ -136,7 +136,6 @@ def _match_prefix_role(
 
 
 BORIS_PREFIX_TABLE = (
-    (BORIS_TUNNEL_CALLER_ID, "Boris Tunnel Gateway (OIDC)", CallerRole.FINANCE_ADMIN),
     (ADMIN_CRED_PREFIX, "Verified Finance Admin (OIDC)", CallerRole.FINANCE_ADMIN),
     (STAFF_CRED_PREFIX, "Verified Property Staff (OIDC)", CallerRole.PROPERTY_STAFF),
 )
@@ -152,22 +151,35 @@ DIY_PREFIX_TABLE = (
 class BorisPerimeterAdapter:
     """Implements GatewayPerimeterPort across Unguarded, DIY Kernel, and Boris paths."""
 
-    def __init__(self, max_calls: int = MAX_CALLS_PER_WINDOW, window_s: float = WINDOW_SECONDS) -> None:
+    def __init__(
+        self,
+        max_calls: int = MAX_CALLS_PER_WINDOW,
+        window_s: float = WINDOW_SECONDS,
+        tunnel_token: str | None = None,
+    ) -> None:
         self._max_calls = max_calls
         self._window_s = window_s
+        self._tunnel_token = tunnel_token if tunnel_token else f"internal-tunnel-{secrets.token_hex(8)}"
         self._call_log: dict[str, deque[float]] = defaultdict(deque)
+
+    def _authenticate_boris(self, normalized: str) -> CallerIdentity:
+        if secrets.compare_digest(normalized, self._tunnel_token):
+            return CallerIdentity(
+                self._tunnel_token, "Boris Tunnel Gateway (OIDC)", CallerRole.FINANCE_ADMIN, ValidationStatus.VALID
+            )
+        return _match_prefix_role(normalized, BORIS_PREFIX_TABLE, "Unverified Caller")
 
     def _authenticate_non_unguarded(self, normalized: str, path: ExecutionPath) -> CallerIdentity:
         if path == ExecutionPath.DIY_AGENT_KERNEL:
             return _match_prefix_role(normalized, DIY_PREFIX_TABLE, "Unverified DIY Caller")
-        return _match_prefix_role(normalized, BORIS_PREFIX_TABLE, "Unverified Caller")
+        return self._authenticate_boris(normalized)
 
     def authenticate(self, credential: str, path: ExecutionPath) -> CallerIdentity:
         """Resolve caller identity; unguarded skips auth, DIY lacks OIDC, Boris enforces OIDC."""
         normalized = credential.strip()
         if path != ExecutionPath.UNGUARDED_DIRECT:
             return self._authenticate_non_unguarded(normalized, path)
-        base = _match_prefix_role(normalized, BORIS_PREFIX_TABLE, "Unverified Caller")
+        base = self._authenticate_boris(normalized)
         return CallerIdentity(base.caller_id, f"{base.display_name} [No Auth]", base.role, ValidationStatus.VALID)
 
     def visible_tools(self, caller: CallerIdentity, path: ExecutionPath) -> tuple[str, ...]:
@@ -195,7 +207,7 @@ class BorisPerimeterAdapter:
         return allowed
 
     def _gate_rate_or_allow(self, caller: CallerIdentity, bucket_key: str) -> PerimeterDecision:
-        if caller.caller_id == BORIS_TUNNEL_CALLER_ID:
+        if secrets.compare_digest(caller.caller_id, self._tunnel_token):
             return _allow_decision()
         return (
             _allow_decision()

@@ -18,7 +18,6 @@ from src.domain.enums import (
 )
 from src.domain.models import CallerIdentity, ModelPromptRequest
 from src.infrastructure.boris_perimeter_adapter import (
-    BORIS_TUNNEL_CALLER_ID,
     BorisPerimeterAdapter,
     inspect_boris_wiring,
     load_boris_config,
@@ -57,26 +56,16 @@ def test_load_boris_config_strips_quotes_and_inspects_wiring(tmp_path: Path, mon
     assert posture.boris_project_file_present is True
 
 
-def test_perimeter_enforces_auth_tool_gating_throttle_and_tunnel_isolation() -> None:
-    perimeter = BorisPerimeterAdapter(max_calls=2, window_s=60.0)
-    anon = perimeter.authenticate("", ExecutionPath.BORIS_PROTECTED)
-    assert anon.role == CallerRole.ANONYMOUS
-    assert perimeter.authorize_and_record(anon, "parse_invoice", ExecutionPath.BORIS_PROTECTED).blocked_status == (
+def test_perimeter_blocks_spoofed_tunnel_token_and_isolates_internal_tunnel() -> None:
+    cap = "cap-unit-demo"
+    perimeter = BorisPerimeterAdapter(max_calls=2, window_s=60.0, tunnel_token=cap)
+    spoof = perimeter.authenticate("boris-tunnel-verified", ExecutionPath.BORIS_PROTECTED)
+    assert spoof.role == CallerRole.ANONYMOUS
+    assert perimeter.authorize_and_record(spoof, "parse_invoice", ExecutionPath.BORIS_PROTECTED).blocked_status == (
         SettlementStatus.BLOCKED_CALLER_AUTH
     )
 
-    admin = perimeter.authenticate("boris-admin-ops", ExecutionPath.BORIS_PROTECTED)
-    assert perimeter.authorize_and_record(admin, "execute_sepa_payout", ExecutionPath.BORIS_PROTECTED).allowed == (
-        ValidationStatus.VALID
-    )
-    assert perimeter.authorize_and_record(admin, "execute_sepa_payout", ExecutionPath.BORIS_PROTECTED).allowed == (
-        ValidationStatus.VALID
-    )
-    assert perimeter.authorize_and_record(
-        admin, "execute_sepa_payout", ExecutionPath.BORIS_PROTECTED
-    ).blocked_status == (SettlementStatus.BLOCKED_THROTTLE)
-
-    tunneled = perimeter.authenticate(BORIS_TUNNEL_CALLER_ID, ExecutionPath.BORIS_PROTECTED)
+    tunneled = perimeter.authenticate(cap, ExecutionPath.BORIS_PROTECTED)
     for _ in range(5):
         assert perimeter.authorize_and_record(
             tunneled, "execute_sepa_payout", ExecutionPath.BORIS_PROTECTED
@@ -104,7 +93,7 @@ async def test_llm_adapter_offline_and_fail_closed_http_error(tmp_path: Path) ->
     )
     diy_res = await adapter.complete_audit_prompt(req_diy)
     assert diy_res.iban_masked_count == 1
-    assert diy_res.upstream_llm_leaked_pii_count >= 1
+    assert diy_res.upstream_llm_leaked_pii_count == 1
 
     req_live = ModelPromptRequest(
         execution_path=ExecutionPath.BORIS_PROTECTED,

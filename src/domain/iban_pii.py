@@ -18,7 +18,7 @@ REDACTED_IBAN_LABEL = "[REDACTED_IBAN]"
 REDACTED_NAME_LABEL = "[REDACTED_NAME]"
 IBAN_PATTERN = re.compile(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b")
 CONTEXTUAL_NAME_PATTERN = re.compile(
-    r"(\b(?:tenant|contact|payee|recipient|for|Dr\.|Prof\.|Mr\.|Ms\.)\s+)"
+    r"(\b(?:tenant|contact|payee|recipient|Dr\.|Prof\.|Mr\.|Ms\.)\s+)"
     r"((?:(?:Dr\.|Prof\.)\s+)?[A-Z][a-z]{2,}\s+[A-Z][a-z]{2,})\b"
 )
 
@@ -81,7 +81,7 @@ def _replace_contextual_names(text: str) -> tuple[str, int]:
 
 
 def mask_names_strict(text: str, known_names: tuple[str, ...]) -> PiiScreenReport:
-    """Mask known and contextual personal names to mirror Boris Strict NER offline."""
+    """Mask known names first, then remaining contextual names without double counting."""
     current = text
     total_hits = 0
     for name in known_names:
@@ -112,8 +112,7 @@ def count_unmasked_ibans(text: str) -> int:
 
 
 def count_unmasked_pii(text: str, known_names: tuple[str, ...]) -> int:
-    """Count raw IBANs plus known and contextual personal names still in text."""
-    iban_hits = count_unmasked_ibans(text)
-    known_hits = sum(1 for name in known_names if name.strip() and name.strip().lower() in text.lower())
-    ctx_hits = len(CONTEXTUAL_NAME_PATTERN.findall(text))
-    return iban_hits + known_hits + ctx_hits
+    """Count deduplicated raw IBANs and personal names remaining in text."""
+    after_ibans = mask_ibans_only(text)
+    after_names = mask_names_strict(after_ibans.sanitized_text, known_names)
+    return after_ibans.masked_iban_count + after_names.masked_name_count
