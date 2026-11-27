@@ -114,6 +114,7 @@ def _verify_custom_idempotent_settlement(page: Page) -> None:
 
 def test_dashboard_three_modes_custom_invoice_and_tamper(page: Page, live_server_url: str) -> None:
     page.goto(live_server_url, wait_until="networkidle")
+    page.select_option("#llmModeSelect", "DETERMINISTIC_OFFLINE")
     page.select_option("#callerSelect", "boris-staff-alice")
     page.click("#runCompareBtn")
     expect(page.locator("#uStatus")).to_have_text("EXECUTED_UNSAFE_UNGUARDED")
@@ -135,6 +136,7 @@ def test_dashboard_three_modes_custom_invoice_and_tamper(page: Page, live_server
 
 def test_dashboard_six_vector_suite_and_hijack_block(page: Page, live_server_url: str) -> None:
     page.goto(live_server_url, wait_until="networkidle")
+    page.select_option("#llmModeSelect", "DETERMINISTIC_OFFLINE")
     page.select_option("#scenarioSelect", "SCENARIO_MEMO_IBAN_HIJACK")
     page.select_option("#callerSelect", "boris-admin-ops")
     page.click("#runCompareBtn")

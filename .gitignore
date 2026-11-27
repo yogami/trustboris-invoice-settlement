@@ -13,3 +13,6 @@ __pycache__/
 *.db-wal
 test-results/
 playwright-report/
+*.keys.json
+.boris/
+.railway/

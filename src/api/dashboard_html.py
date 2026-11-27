@@ -286,6 +286,9 @@ async function loadInitialState() {
   gwBadge.textContent = health.boris_wiring.boris_llm_gateway_configured
     ? "Boris LLM Gateway: Connected"
     : "OpenRouter + Local Boris Ready";
+  if (health.boris_wiring.boris_llm_gateway_configured || health.boris_wiring.openrouter_fallback_ready) {
+    document.getElementById("llmModeSelect").value = "LIVE_MODEL";
+  }
   document.getElementById("diyBody").innerHTML = scen.diy_comparison.map((row) =>
     `<tr><td><strong>${esc(row.control_area)}</strong></td><td>${esc(row.unguarded_behavior)}</td>` +
     `<td>${esc(row.diy_middleware_cost)}</td><td>${esc(row.trust_boris_plus_vera)}</td></tr>`

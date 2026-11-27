@@ -168,13 +168,20 @@ def _tampered_copy(record: ProofOfExecutionRecord) -> ProofOfExecutionRecord:
     )
 
 
+def _bundle_links_valid(bundle: FullVeraBundle) -> bool:
+    token_match = bundle.poe.decision_token_hash == sha256_hex(pdp_token_signing_bytes(bundle.token))
+    receipt_match = bundle.poe.receipt_hash == sha256_hex(receipt_signing_bytes(bundle.receipt))
+    return token_match and receipt_match
+
+
 def _evaluate_live_status(
     chain_report: ChainVerificationReport,
     sig_count: int,
     expected_sigs: int,
+    cross_mismatches: int,
 ) -> tuple[ValidationStatus, str]:
-    if sig_count != expected_sigs:
-        return ValidationStatus.INVALID, "One or more 3-object VERA Ed25519 signatures failed."
+    if sig_count != expected_sigs or cross_mismatches > 0:
+        return ValidationStatus.INVALID, "One or more 3-object VERA signatures or cross-hashes failed."
     return chain_report.status, chain_report.reason
 
 
@@ -326,7 +333,10 @@ class AttackComparisonService:
         records = tuple(bundle.poe for bundle in bundles)
         chain_report = verify_poe_chain_links(records)
         sig_count = self._count_bundle_signatures(bundles)
-        live_status, reason = _evaluate_live_status(chain_report, sig_count, len(bundles) * SIGS_PER_BUNDLE)
+        cross_mismatches = sum(0 if _bundle_links_valid(bundle) else 1 for bundle in bundles)
+        live_status, reason = _evaluate_live_status(
+            chain_report, sig_count, len(bundles) * SIGS_PER_BUNDLE, cross_mismatches
+        )
         tamper_status, tamper_reason = self._simulate_tamper(records)
         latest_hash = records[-1].self_hash if records else ""
         return LedgerTamperReport(

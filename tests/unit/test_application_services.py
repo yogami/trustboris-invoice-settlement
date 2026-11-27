@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -15,6 +16,7 @@ from src.application.attack_comparison import AttackComparisonService
 from src.application.settlement_service import SettlementDeps, SettlementService
 from src.domain.enums import ExecutionPath, LlmExecutionMode, RequestedAction, SettlementStatus
 from src.domain.models import CustomInvoiceInput, SettlementCommand
+from src.domain.vera_receipts import FullVeraBundle
 from src.infrastructure.boris_perimeter_adapter import BorisGatewayConfig, BorisPerimeterAdapter
 from src.infrastructure.ed25519_crypto import Ed25519Keyring
 from src.infrastructure.llm_gateway_adapter import LlmGatewayAdapter
@@ -111,3 +113,38 @@ async def test_http_429_and_403_fail_closed_and_distinct_mcp_tools(tmp_path: Pat
     tamper = comparison.verify_and_simulate_tamper()
     assert tamper.record_count == 1
     assert tamper.signatures_verified == 3
+
+
+class _SwappedReceiptLedger(SqlitePoeLedger):
+    def list_bundles(self) -> tuple[FullVeraBundle, ...]:
+        orig = super().list_bundles()
+        return (
+            FullVeraBundle(token=orig[0].token, receipt=orig[1].receipt, poe=orig[0].poe),
+            FullVeraBundle(token=orig[1].token, receipt=orig[0].receipt, poe=orig[1].poe),
+        )
+
+
+@pytest.mark.asyncio
+async def test_cross_object_hash_mismatch_fails_live_ledger(tmp_path: Path) -> None:
+    cfg = BorisGatewayConfig("", "", "gpt-4o-mini", "", "openai/gpt-4o-mini", "")
+    model_client = LlmGatewayAdapter(cfg)
+    signer = Ed25519Keyring(tmp_path / "keys.json")
+    deps = _make_sim_deps(tmp_path, model_client, signer)
+    settlement = SettlementService(deps)
+    for idx in ("INV-A", "INV-B"):
+        custom = CustomInvoiceInput(idx, "Stadtwerke", "DE89370400440532013000", 119_000, 19, "Heating")
+        cmd = SettlementCommand(
+            "CUSTOM_INVOICE",
+            "boris-admin-ops",
+            ExecutionPath.BORIS_PROTECTED,
+            RequestedAction.SETTLE_PAYOUT,
+            LlmExecutionMode.DETERMINISTIC_OFFLINE,
+            custom,
+        )
+        await settlement.run_settlement(cmd)
+    swapped_deps = replace(deps, ledger=_SwappedReceiptLedger(tmp_path / "sim.db"))
+    comparison = AttackComparisonService(swapped_deps, lambda: _sim_ctx(model_client, signer))
+    report = comparison.verify_and_simulate_tamper()
+    assert report.signatures_verified == 6
+    assert report.live_chain_status.value == "INVALID"
+    assert "cross-hashes" in report.live_reason
