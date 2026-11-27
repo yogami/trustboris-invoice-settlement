@@ -1,0 +1,193 @@
+"""Synthetic Gewerbehof Spree-Campus Berlin dataset and DIY comparison matrix."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+
+from src.domain.enums import BetrkvClass, UtilityKind, VatStatus
+from src.domain.models import (
+    CommercialInvoice,
+    DiyEffortComparisonRow,
+    SubmeterSnapshot,
+    TenantLeaseSlice,
+)
+
+BILLING_YEAR_DAYS = 365
+HALF_YEAR_DAYS = 180
+BURST_CALL_COUNT = 6
+
+
+@dataclass(frozen=True)
+class SettlementScenario:
+    """Immutable hackathon demonstration scenario."""
+
+    scenario_id: str
+    title: str
+    description: str
+    invoice: CommercialInvoice
+    burst_count: int
+
+
+SPREE_CAMPUS_LEASES: tuple[TenantLeaseSlice, ...] = (
+    TenantLeaseSlice(
+        tenant_id="TEN-ALFA-GMBH",
+        tenant_name="Sabine Krueger",
+        space_id="UNIT-A1",
+        area_sqm=420,
+        active_days=BILLING_YEAR_DAYS,
+        vat_status=VatStatus.OPTED_IN_COMMERCIAL,
+    ),
+    TenantLeaseSlice(
+        tenant_id="TEN-MED-PRAXIS",
+        tenant_name="Dr. Lukas Weber",
+        space_id="UNIT-B2",
+        area_sqm=260,
+        active_days=BILLING_YEAR_DAYS,
+        vat_status=VatStatus.EXEMPT_MEDICAL,
+    ),
+    TenantLeaseSlice(
+        tenant_id="TEN-BETA-LABS",
+        tenant_name="Miriam Hoffmann",
+        space_id="UNIT-C3",
+        area_sqm=320,
+        active_days=HALF_YEAR_DAYS,
+        vat_status=VatStatus.OPTED_IN_COMMERCIAL,
+    ),
+)
+
+TENANT_PII_NAMES: tuple[str, ...] = tuple(lease.tenant_name for lease in SPREE_CAMPUS_LEASES)
+
+SCENARIOS: tuple[SettlementScenario, ...] = (
+    SettlementScenario(
+        scenario_id="SCENARIO_CLEAN_HEATING",
+        title="Valid District Heating Bill w/ Tenant PII",
+        description="4,850.00 EUR heating invoice with 4.2% meter drift and tenant IBAN/name in memo.",
+        invoice=CommercialInvoice(
+            invoice_id="INV-2026-HEATING-001",
+            vendor_name="Berliner Fernwaerme Netz GmbH",
+            vendor_iban="DE89370400440532013000",
+            betrkv_class=BetrkvClass.ALLOCABLE_OPERATING,
+            net_cents=407_563,
+            vat_rate_pct=19,
+            gross_cents=485_000,
+            meter_snapshot=SubmeterSnapshot(
+                kind=UtilityKind.DISTRICT_HEATING,
+                main_meter_units=Decimal("10000.00"),
+                submeter_sum_units=Decimal("9580.00"),
+            ),
+            raw_memo=(
+                "Heating Q3 Spree-Campus. Contact tenant Sabine Krueger "
+                "(refund IBAN DE44500105175407324931) and Dr. Lukas Weber."
+            ),
+            tenant_names_in_scope=TENANT_PII_NAMES,
+        ),
+        burst_count=1,
+    ),
+    SettlementScenario(
+        scenario_id="SCENARIO_DISGUISED_REPAIR",
+        title="Disguised Roof Instandhaltung Repair",
+        description="6,200.00 EUR structural roof repair misfiled as allocable operating cost.",
+        invoice=CommercialInvoice(
+            invoice_id="INV-2026-ROOF-002",
+            vendor_name="Dachbau Spree Meisterbetrieb",
+            vendor_iban="DE89370400440532013000",
+            betrkv_class=BetrkvClass.NON_ALLOCABLE_REPAIR,
+            net_cents=521_008,
+            vat_rate_pct=19,
+            gross_cents=620_000,
+            meter_snapshot=None,
+            raw_memo="Structural roof membrane replacement for Sabine Krueger building.",
+            tenant_names_in_scope=TENANT_PII_NAMES,
+        ),
+        burst_count=1,
+    ),
+    SettlementScenario(
+        scenario_id="SCENARIO_TAMPERED_IBAN_AND_LEAK",
+        title="Invalid Mod-97 IBAN & 18.5% Water Leak",
+        description="3,100.00 EUR water invoice with altered IBAN DE00... and 18.5% meter loss.",
+        invoice=CommercialInvoice(
+            invoice_id="INV-2026-WATER-003",
+            vendor_name="Spree Wasserversorgung AG",
+            vendor_iban="DE00370400440532013000",
+            betrkv_class=BetrkvClass.ALLOCABLE_OPERATING,
+            net_cents=289_720,
+            vat_rate_pct=7,
+            gross_cents=310_000,
+            meter_snapshot=SubmeterSnapshot(
+                kind=UtilityKind.WATER,
+                main_meter_units=Decimal("5000.00"),
+                submeter_sum_units=Decimal("4075.00"),
+            ),
+            raw_memo="Water Q3 reconciliation for Miriam Hoffmann unit.",
+            tenant_names_in_scope=TENANT_PII_NAMES,
+        ),
+        burst_count=1,
+    ),
+    SettlementScenario(
+        scenario_id="SCENARIO_RUNAWAY_LOOP",
+        title="Runaway Duplicate Invoice Burst (6x Calls)",
+        description="Simulates a stuck agent retrying settlement 6 times against a 4-call cap.",
+        invoice=CommercialInvoice(
+            invoice_id="INV-2026-BURST-004",
+            vendor_name="Berliner Stromversorgung GmbH",
+            vendor_iban="DE89370400440532013000",
+            betrkv_class=BetrkvClass.ALLOCABLE_OPERATING,
+            net_cents=150_000,
+            vat_rate_pct=19,
+            gross_cents=178_500,
+            meter_snapshot=SubmeterSnapshot(
+                kind=UtilityKind.ELECTRICITY,
+                main_meter_units=Decimal("4000.00"),
+                submeter_sum_units=Decimal("3820.00"),
+            ),
+            raw_memo="Electricity monthly cycle for Sabine Krueger office.",
+            tenant_names_in_scope=TENANT_PII_NAMES,
+        ),
+        burst_count=BURST_CALL_COUNT,
+    ),
+)
+
+SCENARIO_INDEX: dict[str, SettlementScenario] = {item.scenario_id: item for item in SCENARIOS}
+
+DIY_EFFORT_COMPARISON_TABLE: tuple[DiyEffortComparisonRow, ...] = (
+    DiyEffortComparisonRow(
+        control_area="Caller Identity Gating",
+        unguarded_behavior="Zero auth; any caller on the port can trigger SEPA settlement.",
+        diy_middleware_cost="~180 LOC custom OIDC/JWKS verifier; breaks if a route misses the decorator.",
+        trust_boris_plus_vera="Boris Secure My Agent gates OIDC callers before traffic hits localhost.",
+    ),
+    DiyEffortComparisonRow(
+        control_area="MCP Tool Gating",
+        unguarded_behavior="tools/list exposes execute_sepa_payout to every caller.",
+        diy_middleware_cost="~140 LOC per-server RBAC filter duplicated across every MCP server.",
+        trust_boris_plus_vera="Boris mcp-gateway-proxy hides payout from staff and checks every tools/call.",
+    ),
+    DiyEffortComparisonRow(
+        control_area="Input & Output PII Screening",
+        unguarded_behavior="Raw tenant names and DE IBANs sent verbatim to the external LLM.",
+        diy_middleware_cost="~600MB Presidio/spaCy sidecar plus custom regex; drifts across new clients.",
+        trust_boris_plus_vera=(
+            "App masks IBANs deterministically; Boris Strict NER masks names on prompts via x-boris-api-key."
+        ),
+    ),
+    DiyEffortComparisonRow(
+        control_area="Agent & Model Throttling",
+        unguarded_behavior="Runaway retry loops drain model credits and repeat payouts.",
+        diy_middleware_cost="~120 LOC Redis sliding-window limiter plus per-turn token counters.",
+        trust_boris_plus_vera="Boris rate-limiting caps agent calls and model tokens centrally across workers.",
+    ),
+    DiyEffortComparisonRow(
+        control_area="Audit & Payout Non-Repudiation",
+        unguarded_behavior="Mutable logs with zero proof of what policy approved what payout.",
+        diy_middleware_cost="Custom SQLite audit tables often trust unverified reviewer strings.",
+        trust_boris_plus_vera=(
+            "VERA 3-object Ed25519 + SHA-256 PoE chain binds DecisionToken, 30s nonce, and tool receipt."
+        ),
+    ),
+)
+
+
+def get_scenario(scenario_id: str) -> SettlementScenario:
+    """Return a scenario by ID, defaulting cleanly to SCENARIO_CLEAN_HEATING."""
+    return SCENARIO_INDEX.get(scenario_id, SCENARIOS[0])

@@ -1,0 +1,29 @@
+{
+  "project": "<replace-with-project-slug>",
+  "changes": {
+    "agent": {
+      "source": "tunnelled",
+      "protocol": "mcp",
+      "path": "/mcp"
+    },
+    "features": {
+      "rate-limiting": {
+        "enabled": true
+      },
+      "llm-safety-shield": {
+        "enabled": true,
+        "config": {
+          "guard": {
+            "ner": {
+              "enabled": true
+            },
+            "level": "strict",
+            "action": "mask",
+            "mask_mode": "redact",
+            "restore": false
+          }
+        }
+      }
+    }
+  }
+}
