@@ -1,5 +1,5 @@
 {
-  "project": "<replace-with-project-slug>",
+  "project": "teal-cobalt-5174",
   "changes": {
     "agent": {
       "source": "tunnelled",

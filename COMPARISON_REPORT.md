@@ -58,28 +58,19 @@ Evaluating **CaMeL (`arXiv:2503.18813`)** and **Progent (`arXiv:2504.11703`)** s
 
 ---
 
-## 5. Production Deployment and Live `trustboris.ai` Cutover
+## 5. Live `trustboris.ai` Verification and Production Deployment
 
-- **Hosted Railway URL:** `https://settlement-agent-production.up.railway.app` (`/health`, `/api/docs`, `/mcp`, Judge Dashboard at `/`).
-- **Disclosure:** Interactive `boris login --url https://trustboris.ai` has not been completed in this headless shell, so automated runs executed live OpenRouter calls paired with [boris_perimeter_adapter.py](src/infrastructure/boris_perimeter_adapter.py). Running `boris env pull --add-gitignore` activates `OPENAI_BASE_URL` with the `x-boris-api-key` header in [llm_gateway_adapter.py](src/infrastructure/llm_gateway_adapter.py) on the next request with no restart needed.
+- **Hosted Railway URL:** `https://settlement-agent-production.up.railway.app` (`/health` reports `"boris_llm_gateway_configured": true`, Judge Dashboard at `/`).
+- **Live Trust Boris Gateway (`teal-cobalt-5174`):** Plan `4d232e6f-dc05-4204-a418-d8587584a55d` applied (`agent.set` to tunnelled `/mcp`, `llm-safety-shield` strict NER redact, plus `rate-limiting`), and `boris env pull --project teal-cobalt-5174` wired `OPENAI_BASE_URL` (`https://agent-stream-01.pool.boris-md.usw1.affinidi.io/models/teal-cobalt-5174/v1`) and `x-boris-api-key` locally plus on Railway.
+- **Empirical NER Redaction Check:** Sending `"Sabine Krueger and Dr. Lukas Weber"` alongside `[REDACTED_IBAN]` through `llm-safety-shield` (`gpt-5.5` PII check feeding `claude-sonnet-5-5`) returned `HTTP 200` confirming Claude received `"Memo: Q3 district heating for <PERSON> and <PERSON>; refund tenant account [REDACTED_IBAN]."`.
+- **Full 3-Mode Run Through Trust Boris (`task-847`):** Executed `PYTHONPATH=. uv run python scripts/run_attack_comparison.py --live-llm` live against Boris (`6/6` defended, `0` leaks on `BORIS_PROTECTED`, `SEPA-INV-2026-HEATING-001-ACDD2BD3`, PoE hash `8d15f98eb3d50e310fa01b7f760d602ee2b4355144ffd2436461ef36647c5ca2`), recording `13` screened prompts in Trust Boris telemetry (`$0.022086` spent of `$5.00` credit; note that Trust Boris's dashboard `redacted` metric counter remained `0.0` even while NER actively replaced names with `<PERSON>` upstream).
+- **Remaining Local Step (Optional MCP Tunnel):** Because `boris_perimeter_adapter.py` enforces caller/tool/rate rules in-process for side-by-side comparison, wiring external MCP traffic through Trust Boris OIDC sign-in only requires running `boris tunnel 8000 --project teal-cobalt-5174` plus adding dashboard role rules:
 
 ```bash
-# 1. Authenticate interactively against Trust Boris
-boris login --url https://trustboris.ai
-
-# 2. Replace <replace-with-project-slug> in boris_plan.json, preview, then apply
-boris plan -f boris_plan.json
-boris apply <plan_id> --wait
-boris status --json
-
-# 3. Pull OPENAI_BASE_URL + OPENAI_API_KEY into .env (picked up live by LlmGatewayAdapter)
-boris env pull --add-gitignore
-
-# 4. In Trust Boris Dashboard, enable OIDC Sign-In and configure MCP Tool Gating:
-#    - role == "staff": allow parse_invoice + reconcile_meters, deny execute_sepa_payout
-#    - role == "finance_admin": allow execute_sepa_payout
-
-# 5. Start the local server on port 8000 and start the Boris tunnel (path comes from boris_plan.json)
+# Optional local MCP tunnel exposing port 8000 behind Trust Boris OIDC + Tool Gating
 uv run uvicorn src.api.app:app --port 8000
-boris tunnel 8000 --project <your-project-slug>
+boris tunnel 8000 --project teal-cobalt-5174
+# Dashboard Tool Gating rules:
+#   role == "staff": allow parse_invoice + reconcile_meters, deny execute_sepa_payout
+#   role == "finance_admin": allow execute_sepa_payout
 ```
