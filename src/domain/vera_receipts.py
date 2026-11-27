@@ -14,6 +14,17 @@ NONCE_TTL_SECONDS = 30
 SIGNATURE_ALGO_ED25519 = "Ed25519"
 
 
+def canonical_json_bytes(payload: dict[str, object]) -> bytes:
+    """Serialize dictionary to deterministic RFC 8785-style canonical UTF-8 JSON."""
+    rendered = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return rendered.encode("utf-8")
+
+
+def sha256_hex(payload: bytes) -> str:
+    """Return lowercase 64-char SHA-256 hex digest."""
+    return hashlib.sha256(payload).hexdigest()
+
+
 @dataclass(frozen=True)
 class PdpDecisionToken:
     """Signed Policy Decision Point authorization bound to a single-use nonce."""
@@ -29,6 +40,12 @@ class PdpDecisionToken:
     issued_at_iso: str
     expires_at_iso: str
     signature_hex: str
+
+    def with_signature(self, signature_hex: str) -> PdpDecisionToken:
+        """Return signed immutable copy of PdpDecisionToken."""
+        data = asdict(self)
+        data["signature_hex"] = signature_hex
+        return PdpDecisionToken(**data)
 
 
 @dataclass(frozen=True)
@@ -46,6 +63,12 @@ class ToolExecutionReceipt:
     issued_at_iso: str
     signature_hex: str
 
+    def with_signature(self, signature_hex: str) -> ToolExecutionReceipt:
+        """Return signed immutable copy of ToolExecutionReceipt."""
+        data = asdict(self)
+        data["signature_hex"] = signature_hex
+        return ToolExecutionReceipt(**data)
+
 
 @dataclass(frozen=True)
 class ProofOfExecutionRecord:
@@ -62,6 +85,22 @@ class ProofOfExecutionRecord:
     signature_hex: str
     recorded_at_iso: str
 
+    def with_sealed(self, self_hash: str, signature_hex: str) -> ProofOfExecutionRecord:
+        """Return immutable copy sealed with self_hash and Ed25519 signature."""
+        data = asdict(self)
+        data["self_hash"] = self_hash
+        data["signature_hex"] = signature_hex
+        return ProofOfExecutionRecord(**data)
+
+
+@dataclass(frozen=True)
+class FullVeraBundle:
+    """Complete 3-object VERA proof persisted and verified together."""
+
+    token: PdpDecisionToken
+    receipt: ToolExecutionReceipt
+    poe: ProofOfExecutionRecord
+
 
 @dataclass(frozen=True)
 class ChainVerificationReport:
@@ -73,15 +112,18 @@ class ChainVerificationReport:
     reason: str
 
 
-def canonical_json_bytes(payload: dict[str, object]) -> bytes:
-    """Serialize dictionary to deterministic RFC 8785-style canonical UTF-8 JSON."""
-    rendered = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return rendered.encode("utf-8")
+def pdp_token_signing_bytes(token: PdpDecisionToken) -> bytes:
+    """Canonical unsigned JSON bytes for signing/verifying PdpDecisionToken."""
+    body = asdict(token)
+    body.pop("signature_hex", None)
+    return canonical_json_bytes(body)
 
 
-def sha256_hex(payload: bytes) -> str:
-    """Return lowercase 64-char SHA-256 hex digest."""
-    return hashlib.sha256(payload).hexdigest()
+def receipt_signing_bytes(receipt: ToolExecutionReceipt) -> bytes:
+    """Canonical unsigned JSON bytes for signing/verifying ToolExecutionReceipt."""
+    body = asdict(receipt)
+    body.pop("signature_hex", None)
+    return canonical_json_bytes(body)
 
 
 def unsigned_poe_dict(record: ProofOfExecutionRecord) -> dict[str, object]:
@@ -101,6 +143,11 @@ def unsigned_poe_dict(record: ProofOfExecutionRecord) -> dict[str, object]:
 def compute_poe_self_hash(record: ProofOfExecutionRecord) -> str:
     """Compute SHA-256 hash over canonical unsigned ProofOfExecution fields."""
     return sha256_hex(canonical_json_bytes(unsigned_poe_dict(record)))
+
+
+def poe_signing_bytes(record: ProofOfExecutionRecord) -> bytes:
+    """Return canonical bytes signing the computed PoE self_hash directly."""
+    return record.self_hash.encode("utf-8")
 
 
 def assert_pii_minimized_receipt(

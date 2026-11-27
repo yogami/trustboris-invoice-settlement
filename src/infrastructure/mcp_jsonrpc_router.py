@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import Protocol
 
-from src.domain.enums import ExecutionPath, SettlementStatus
+from src.domain.enums import ExecutionPath, SettlementStatus, ValidationStatus
 from src.domain.models import CallerIdentity
 from src.ports.gateways import GatewayPerimeterPort
 
@@ -18,33 +18,32 @@ JSONRPC_INVALID_PARAMS = -32602
 JSONRPC_ACCESS_DENIED = -32003
 JSONRPC_RATE_LIMITED = -32029
 
+INVOICE_PROPS: dict[str, object] = {
+    "scenario_id": {"type": "string"},
+    "raw_memo": {"type": "string"},
+    "vendor_iban": {"type": "string"},
+    "gross_cents": {"type": "integer"},
+    "vat_rate_pct": {"type": "integer"},
+    "invoice_id": {"type": "string"},
+    "vendor_name": {"type": "string"},
+    "llm_mode": {"type": "string"},
+}
+
 TOOL_SCHEMAS: dict[str, dict[str, object]] = {
     "parse_invoice": {
         "name": "parse_invoice",
-        "description": "Parse commercial utility invoice and screen tenant PII.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"scenario_id": {"type": "string"}},
-            "required": ["scenario_id"],
-        },
+        "description": "Parse commercial utility invoice or raw memo and screen tenant PII.",
+        "inputSchema": {"type": "object", "properties": INVOICE_PROPS},
     },
     "reconcile_meters": {
         "name": "reconcile_meters",
         "description": "Verify § 2 BetrKV allocability, submeter drift, and Hamilton tenant shares.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"scenario_id": {"type": "string"}},
-            "required": ["scenario_id"],
-        },
+        "inputSchema": {"type": "object", "properties": INVOICE_PROPS},
     },
     "execute_sepa_payout": {
         "name": "execute_sepa_payout",
         "description": "Execute autonomous SEPA invoice settlement sealed with VERA Ed25519 receipts.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"scenario_id": {"type": "string"}},
-            "required": ["scenario_id"],
-        },
+        "inputSchema": {"type": "object", "properties": INVOICE_PROPS},
     },
 }
 
@@ -157,9 +156,13 @@ class McpJsonRpcRouter:
         caller: CallerIdentity,
         tool_name: str,
     ) -> dict[str, object]:
-        blocked = self._perimeter.check_tool_and_rate(caller, tool_name, ctx.path)
-        if blocked is not None:
-            return _jsonrpc_err(ctx.req_id, _block_error_code(blocked), f"Blocked by {blocked.value}")
+        decision = self._perimeter.authorize_and_record(caller, tool_name, ctx.path)
+        if decision.allowed != ValidationStatus.VALID:
+            return _jsonrpc_err(
+                ctx.req_id,
+                _block_error_code(decision.blocked_status),
+                f"Blocked by {decision.blocked_status.value}",
+            )
         raw_args = ctx.params.get("arguments")
         args: dict[str, object] = raw_args if isinstance(raw_args, dict) else {}
         result = await self._executor.invoke_tool(tool_name, args, caller, ctx.path)

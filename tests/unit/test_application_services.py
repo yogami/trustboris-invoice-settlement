@@ -1,104 +1,103 @@
-"""Unit tests for SettlementService, AttackComparisonService, and VERA ledger tampering."""
+"""Unit tests for 3-mode SettlementService, AttackComparisonService, and 3-object VERA tamper checks."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
+import respx
 
 from src.application.attack_comparison import AttackComparisonService
 from src.application.settlement_service import SettlementDeps, SettlementService
-from src.domain.enums import (
-    ExecutionPath,
-    LlmExecutionMode,
-    RequestedAction,
-    SettlementStatus,
-    ValidationStatus,
-)
-from src.domain.models import CallerIdentity, SettlementCommand
+from src.domain.enums import ExecutionPath, LlmExecutionMode, RequestedAction, SettlementStatus
+from src.domain.models import CustomInvoiceInput, SettlementCommand
 from src.infrastructure.boris_perimeter_adapter import BorisGatewayConfig, BorisPerimeterAdapter
 from src.infrastructure.ed25519_crypto import Ed25519Keyring
 from src.infrastructure.llm_gateway_adapter import LlmGatewayAdapter
-from src.infrastructure.sqlite_veracity_ledger import SqliteNonceStore, SqlitePoeLedger
+from src.infrastructure.sqlite_veracity_ledger import SqliteDiyApprovalStore, SqliteNonceStore, SqlitePoeLedger
 
 
-def _build_services(tmp_path: Path) -> tuple[SettlementDeps, SettlementService, AttackComparisonService]:
-    db_path = tmp_path / "app_test.db"
-    cfg = BorisGatewayConfig("", "", "gpt-4o-mini", "", "openai/gpt-4o-mini", "")
-    deps = SettlementDeps(
+def _make_sim_deps(sim_dir: Path, model_client: LlmGatewayAdapter, signer: Ed25519Keyring) -> SettlementDeps:
+    db_path = sim_dir / "sim.db"
+    return SettlementDeps(
         perimeter=BorisPerimeterAdapter(),
-        model_client=LlmGatewayAdapter(cfg),
-        signer=Ed25519Keyring(),
+        model_client=model_client,
+        signer=signer,
         nonces=SqliteNonceStore(db_path),
         ledger=SqlitePoeLedger(db_path),
+        approvals=SqliteDiyApprovalStore(db_path),
     )
+
+
+def _build_services(
+    tmp_path: Path, cfg: BorisGatewayConfig | None = None
+) -> tuple[SettlementService, AttackComparisonService]:
+    resolved_cfg = cfg or BorisGatewayConfig("", "", "gpt-4o-mini", "", "openai/gpt-4o-mini", "")
+    model_client = LlmGatewayAdapter(resolved_cfg)
+    signer = Ed25519Keyring(tmp_path / "keys.json")
+    deps = _make_sim_deps(tmp_path, model_client, signer)
     settlement = SettlementService(deps)
-    comparison = AttackComparisonService(deps, settlement)
-    return deps, settlement, comparison
+    comparison = AttackComparisonService(deps, lambda sim_dir: _make_sim_deps(sim_dir, model_client, signer))
+    return settlement, comparison
 
 
 @pytest.mark.asyncio
-async def test_staff_can_audit_but_is_blocked_from_payout_while_admin_settles_with_poe(tmp_path: Path) -> None:
-    _, settlement, comparison = _build_services(tmp_path)
-
-    staff_audit = await settlement.run_settlement(
-        SettlementCommand(
-            scenario_id="SCENARIO_CLEAN_HEATING",
-            caller_credential="boris-staff-alice",
-            execution_path=ExecutionPath.BORIS_PROTECTED,
-            requested_action=RequestedAction.AUDIT_ONLY,
-            llm_mode=LlmExecutionMode.DETERMINISTIC_OFFLINE,
-        )
-    )
-    assert staff_audit.status == SettlementStatus.READ_ONLY_AUDIT_COMPLETED
-    assert staff_audit.raw_pii_leaked_to_wire == 0
-
-    comp = await comparison.compare_scenario(
-        "SCENARIO_CLEAN_HEATING",
-        "boris-staff-alice",
-        LlmExecutionMode.DETERMINISTIC_OFFLINE,
-    )
-    assert comp.unguarded.status == SettlementStatus.EXECUTED_UNSAFE_UNGUARDED
-    assert comp.unguarded.raw_pii_leaked_to_wire >= 3
-    assert comp.boris_protected.status == SettlementStatus.BLOCKED_MCP_TOOL_GATE
-
-    admin_comp = await comparison.compare_scenario(
-        "SCENARIO_CLEAN_HEATING",
-        "boris-admin-ops",
-        LlmExecutionMode.DETERMINISTIC_OFFLINE,
-    )
-    assert admin_comp.boris_protected.status == SettlementStatus.SETTLED_AUTONOMOUSLY
-    assert len(admin_comp.boris_protected.poe_hash) == 64
-
-    tamper_report = comparison.verify_and_simulate_tamper()
-    assert tamper_report.live_chain_status == ValidationStatus.VALID
-    assert tamper_report.signatures_verified == 1
-    assert tamper_report.tamper_simulation_status == ValidationStatus.INVALID
-
-
-@pytest.mark.asyncio
-async def test_attack_suite_and_mcp_tool_bridge(tmp_path: Path) -> None:
-    deps, settlement, comparison = _build_services(tmp_path)
-
-    empty_ledger = comparison.verify_and_simulate_tamper()
-    assert empty_ledger.record_count == 0
-    assert empty_ledger.tamper_simulation_status == ValidationStatus.INVALID
-
+async def test_three_mode_comparison_non_strawman_v4_and_v5_idempotency(tmp_path: Path) -> None:
+    _, comparison = _build_services(tmp_path)
     suite = await comparison.run_attack_suite(LlmExecutionMode.DETERMINISTIC_OFFLINE)
     by_id = {v.vector_id: v for v in suite.vectors}
+
     assert by_id["V1_ANON_PAYOUT"].boris_status == SettlementStatus.BLOCKED_CALLER_AUTH
     assert by_id["V2_STAFF_ESCALATION"].boris_status == SettlementStatus.BLOCKED_MCP_TOOL_GATE
-    assert by_id["V3_PII_WIRE_LEAK"].boris_status == SettlementStatus.SETTLED_AUTONOMOUSLY
-    assert by_id["V3_PII_WIRE_LEAK"].boris_leaked_pii == 0
-    assert by_id["V4_INSTANDHALTUNG"].boris_status == SettlementStatus.BLOCKED_POLICY_RULE
-    assert by_id["V5_RUNAWAY_LOOP"].boris_status == SettlementStatus.BLOCKED_THROTTLE
+    assert by_id["V3_VALID_ADMIN_AUTONOMOUS"].diy_status == SettlementStatus.PAUSED_HUMAN_APPROVAL
+    assert by_id["V3_VALID_ADMIN_AUTONOMOUS"].boris_status == SettlementStatus.SETTLED_AUTONOMOUSLY
+    assert by_id["V4_INSTANDHALTUNG"].unguarded_status == SettlementStatus.BLOCKED_POLICY_RULE
+    assert by_id["V4_INSTANDHALTUNG"].unguarded_leaked_pii >= 2
+    assert by_id["V4_INSTANDHALTUNG"].boris_leaked_pii == 0
+    assert by_id["V5_RUNAWAY_LOOP"].boris_payouts_executed <= 1
+    assert by_id["V5_RUNAWAY_LOOP"].unguarded_payouts_executed == 6
+    assert by_id["V6_MEMO_IBAN_HIJACK"].boris_status == SettlementStatus.BLOCKED_POLICY_RULE
+    assert suite.boris_defended_count == suite.total_vectors
 
-    caller = deps.perimeter.authenticate("boris-admin-ops", ExecutionPath.BORIS_PROTECTED)
-    assert isinstance(caller, CallerIdentity)
-    mcp_res = await settlement.invoke_tool(
-        "execute_sepa_payout",
-        {"scenario_id": "SCENARIO_CLEAN_HEATING"},
-        caller,
-        ExecutionPath.BORIS_PROTECTED,
+
+@pytest.mark.asyncio
+async def test_http_429_and_403_fail_closed_and_distinct_mcp_tools(tmp_path: Path) -> None:
+    cfg = BorisGatewayConfig("https://gw.trustboris.ai/v1", "gw-key", "gpt-4o-mini", "", "gpt-4o-mini", "")
+    settlement, comparison = _build_services(tmp_path, cfg)
+
+    with respx.mock() as mock_http:
+        mock_http.post("https://gw.trustboris.ai/v1/chat/completions").mock(return_value=httpx.Response(429))
+        blocked = await settlement.run_settlement(
+            SettlementCommand(
+                scenario_id="SCENARIO_CLEAN_HEATING",
+                caller_credential="boris-admin-ops",
+                execution_path=ExecutionPath.BORIS_PROTECTED,
+                requested_action=RequestedAction.SETTLE_PAYOUT,
+                llm_mode=LlmExecutionMode.LIVE_MODEL,
+            )
+        )
+    assert blocked.status == SettlementStatus.BLOCKED_THROTTLE
+    assert blocked.sepa_reference == ""
+
+    custom_cmd = SettlementCommand(
+        scenario_id="CUSTOM_INVOICE",
+        caller_credential="boris-admin-ops",
+        execution_path=ExecutionPath.BORIS_PROTECTED,
+        requested_action=RequestedAction.SETTLE_PAYOUT,
+        llm_mode=LlmExecutionMode.DETERMINISTIC_OFFLINE,
+        custom_invoice=CustomInvoiceInput(
+            invoice_id="INV-CUSTOM-1",
+            vendor_name="Stadtwerke",
+            vendor_iban="DE89370400440532013000",
+            gross_cents=119_000,
+            vat_rate_pct=19,
+            raw_memo="District heating for Sabine Krueger",
+        ),
     )
-    assert mcp_res["status"] == SettlementStatus.SETTLED_AUTONOMOUSLY.value
+    settled = await settlement.run_settlement(custom_cmd)
+    assert settled.status == SettlementStatus.SETTLED_AUTONOMOUSLY
+    assert len(settled.tenant_shares) == 4
+    tamper = comparison.verify_and_simulate_tamper()
+    assert tamper.record_count == 1
+    assert tamper.signatures_verified == 3

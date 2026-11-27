@@ -1,11 +1,11 @@
-"""ISP-compliant cryptographic signer, nonce, and PoE ledger ports."""
+"""ISP-compliant cryptographic signer, nonce, VERA ledger, and DIY approval ports."""
 
 from __future__ import annotations
 
 from typing import Protocol
 
 from src.domain.enums import ValidationStatus
-from src.domain.vera_receipts import ProofOfExecutionRecord
+from src.domain.vera_receipts import FullVeraBundle
 
 
 class CryptoSignerPort(Protocol):
@@ -32,10 +32,20 @@ class NonceStorePort(Protocol):
 
 
 class PoeLedgerPort(Protocol):
-    """Append-only ProofOfExecution chain store."""
+    """Append-only 3-object VERA bundle store enforcing invoice idempotency."""
 
-    def append_record(self, record: ProofOfExecutionRecord) -> None:
-        """Persist a new PoE link at the tail of the chain."""
+    def append_bundle(self, bundle: FullVeraBundle, invoice_id: str) -> ValidationStatus:
+        """Persist token, receipt, and PoE chain atomically; reject duplicate invoice_id."""
 
-    def list_records(self) -> tuple[ProofOfExecutionRecord, ...]:
-        """Return all PoE records ordered by sequence_number."""
+    def list_bundles(self) -> tuple[FullVeraBundle, ...]:
+        """Return all persisted 3-object VERA bundles ordered by sequence_number."""
+
+
+class DiyApprovalPort(Protocol):
+    """Atomic SQLite CAS PENDING human-approval queue ported from agent_kernel."""
+
+    def queue_pending_payout(self, action_id: str, invoice_id: str, gross_cents: int) -> str:
+        """Insert idempotent PENDING human approval record and return row status."""
+
+    def count_pending(self) -> int:
+        """Return number of queued PENDING human approvals."""

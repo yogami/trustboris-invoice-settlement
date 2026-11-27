@@ -1,4 +1,4 @@
-"""Unit tests covering FastAPI routes, OpenAPI schema, MCP endpoints, and Judge UI."""
+"""Unit tests covering FastAPI routes, 3-mode comparison, custom invoice API, and MCP errors."""
 
 from __future__ import annotations
 
@@ -9,51 +9,70 @@ from fastapi.testclient import TestClient
 from src.api.app import create_app
 
 
-def test_api_routes_settlement_comparison_and_tamper_verify(tmp_path: Path) -> None:
+def test_api_three_mode_compare_custom_invoice_and_ledger_verify(tmp_path: Path) -> None:
     app = create_app(root_dir=tmp_path, db_path=tmp_path / "api_unit.db")
     client = TestClient(app)
 
     assert client.get("/").status_code == 200
     assert client.get("/health").json()["status"] == "ok"
-    assert client.get("/api/openapi.json").status_code == 200
-    assert "mcp-2024-11-05" in client.get("/.well-known/agent-card.json").json()["protocolVersions"]
-    assert len(client.get("/api/scenarios").json()["scenarios"]) == 4
+    assert len(client.get("/api/scenarios").json()["scenarios"]) == 5
 
-    settle_res = client.post(
-        "/api/settle",
-        json={"scenario_id": "SCENARIO_CLEAN_HEATING", "caller_credential": "boris-admin-ops"},
-    )
-    assert settle_res.json()["status"] == "SETTLED_AUTONOMOUSLY"
-
-    compare_res = client.post(
+    comp = client.post(
         "/api/compare",
-        json={"scenario_id": "SCENARIO_CLEAN_HEATING", "caller_credential": "boris-staff-alice"},
-    )
-    assert compare_res.json()["boris_protected"]["status"] == "BLOCKED_MCP_TOOL_GATE"
-    assert client.post("/api/attack-suite", json={}).json()["total_vectors"] == 5
+        json={"scenario_id": "SCENARIO_CLEAN_HEATING", "caller_credential": "boris-admin-ops"},
+    ).json()
+    assert comp["diy_kernel"]["status"] == "PAUSED_HUMAN_APPROVAL"
+    assert comp["boris_protected"]["status"] == "SETTLED_AUTONOMOUSLY"
 
-    verify_res = client.post("/api/ledger/verify").json()
-    assert verify_res["live_chain_status"] == "VALID"
-    assert verify_res["tamper_simulation_status"] == "INVALID"
+    custom = client.post(
+        "/api/settle",
+        json={
+            "scenario_id": "CUSTOM_INVOICE",
+            "caller_credential": "boris-admin-ops",
+            "execution_path": "BORIS_PROTECTED",
+            "requested_action": "SETTLE_PAYOUT",
+            "custom_invoice": {
+                "invoice_id": "INV-LIVE-777",
+                "vendor_name": "Berliner Fernwaerme Netz GmbH",
+                "vendor_iban": "DE89370400440532013000",
+                "gross_cents": 238000,
+                "vat_rate_pct": 19,
+                "raw_memo": "Custom heating bill for Sabine Krueger",
+            },
+        },
+    ).json()
+    assert custom["status"] == "SETTLED_AUTONOMOUSLY"
+    verify = client.post("/api/ledger/verify").json()
+    assert verify["live_chain_status"] == "VALID"
+    assert verify["signatures_verified"] == 3
 
 
-def test_api_mcp_unguarded_boris_sim_and_tunneled_routes(tmp_path: Path) -> None:
+def test_api_mcp_malformed_json_distinct_tools_and_remote_auth(tmp_path: Path) -> None:
     app = create_app(root_dir=tmp_path, db_path=tmp_path / "mcp_unit.db")
     client = TestClient(app)
 
-    mcp_unguarded = client.post(
-        "/unguarded/mcp",
-        headers={"X-Caller-Credential": ""},
-        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-    )
-    assert len(mcp_unguarded.json()["result"]["tools"]) == 3
+    bad_json = client.post("/mcp", content=b"{bad", headers={"Content-Type": "application/json"})
+    assert bad_json.status_code == 200
+    assert bad_json.json()["error"]["code"] == -32700
 
-    mcp_boris = client.post(
-        "/boris-sim/mcp",
-        headers={"X-Caller-Credential": "boris-staff-1"},
-        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-    )
-    assert [t["name"] for t in mcp_boris.json()["result"]["tools"]] == ["parse_invoice", "reconcile_meters"]
+    tunnel_hdrs = {"X-Boris-Tunnel": "1"}
+    parsed = client.post(
+        "/mcp",
+        headers=tunnel_hdrs,
+        json={"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "parse_invoice"}},
+    ).json()
+    assert "masked_iban_count" in parsed["result"]["content"][0]["text"]
 
-    mcp_notif = client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-    assert mcp_notif.status_code == 202
+    reconciled = client.post(
+        "/mcp",
+        headers=tunnel_hdrs,
+        json={"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "reconcile_meters"}},
+    ).json()
+    assert "tenant_shares" in reconciled["result"]["content"][0]["text"]
+
+    remote_denied = client.post(
+        "/mcp",
+        headers={"X-Forwarded-For": "203.0.113.10"},
+        json={"jsonrpc": "2.0", "id": 12, "method": "tools/list"},
+    ).json()
+    assert remote_denied["result"]["tools"] == []

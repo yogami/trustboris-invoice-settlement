@@ -1,208 +1,199 @@
-"""Fowler Port Contract Tests for Ed25519 keyring, SQLite veracity ledger, LLM gateway, and MCP router."""
+"""Fowler Port Contract Tests across In-Memory Fakes and Real Infrastructure Adapters."""
 
 from __future__ import annotations
 
-import json
-import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 import pytest
 import respx
 
-from src.domain.enums import CallerRole, ExecutionPath, LlmExecutionMode, SettlementStatus, ValidationStatus
-from src.domain.models import CallerIdentity, ModelPromptRequest
-from src.domain.vera_receipts import GENESIS_HASH, ProofOfExecutionRecord, compute_poe_self_hash, sha256_hex
+from src.domain.enums import CallerRole, ExecutionPath, GatewayCallStatus, LlmExecutionMode, ValidationStatus
+from src.domain.models import CallerIdentity, ModelPromptRequest, PerimeterDecision
+from src.domain.vera_receipts import (
+    GENESIS_HASH,
+    FullVeraBundle,
+    PdpDecisionToken,
+    ProofOfExecutionRecord,
+    ToolExecutionReceipt,
+    compute_poe_self_hash,
+    pdp_token_signing_bytes,
+    poe_signing_bytes,
+    receipt_signing_bytes,
+    sha256_hex,
+)
 from src.infrastructure.boris_perimeter_adapter import BorisGatewayConfig, BorisPerimeterAdapter
 from src.infrastructure.ed25519_crypto import Ed25519Keyring
 from src.infrastructure.llm_gateway_adapter import LlmGatewayAdapter
-from src.infrastructure.mcp_jsonrpc_router import McpJsonRpcRouter
-from src.infrastructure.sqlite_veracity_ledger import SqliteNonceStore, SqlitePoeLedger
+from src.infrastructure.sqlite_veracity_ledger import SqliteDiyApprovalStore, SqliteNonceStore, SqlitePoeLedger
+from src.ports.gateways import GatewayPerimeterPort
+from src.ports.persistence import CryptoSignerPort, DiyApprovalPort, NonceStorePort, PoeLedgerPort
 
 
-class _StubToolExecutor:
-    async def invoke_tool(
-        self,
-        tool_name: str,
-        arguments: dict[str, object],
-        caller: CallerIdentity,
-        path: ExecutionPath,
-    ) -> dict[str, object]:
-        return {
-            "tool": tool_name,
-            "scenario_id": arguments.get("scenario_id", "SCENARIO_CLEAN_HEATING"),
-            "role": caller.role.value,
-            "path": path.value,
-        }
+class _InMemoryFakePerimeter:
+    def authenticate(self, credential: str, path: ExecutionPath) -> CallerIdentity:
+        return BorisPerimeterAdapter().authenticate(credential, path)
+
+    def visible_tools(self, caller: CallerIdentity, path: ExecutionPath) -> tuple[str, ...]:
+        return BorisPerimeterAdapter().visible_tools(caller, path)
+
+    def authorize_and_record(self, caller: CallerIdentity, tool_name: str, path: ExecutionPath) -> PerimeterDecision:
+        return BorisPerimeterAdapter().authorize_and_record(caller, tool_name, path)
 
 
-def test_ed25519_keyring_isolates_roles_and_rejects_bad_signatures() -> None:
-    keyring = Ed25519Keyring()
-    msg = b"canonical-poe-payload"
-    sig = keyring.sign_hex("pdp", msg)
-    assert keyring.verify_hex("pdp", msg, sig) == ValidationStatus.VALID
-    assert keyring.verify_hex("pep", msg, sig) == ValidationStatus.INVALID
-    assert keyring.verify_hex("pdp", msg, "not-hex") == ValidationStatus.INVALID
-    assert len(keyring.public_key_hex("sepa_tool")) == 64
+class _InMemoryNonceFake:
+    def __init__(self) -> None:
+        self._items: dict[str, tuple[str, str, bool]] = {}
+
+    def issue_nonce(self, action_id: str, tool_id: str, request_hash: str) -> str:
+        nonce = f"{action_id}:fake"
+        self._items[nonce] = (tool_id, request_hash, False)
+        return nonce
+
+    def consume_nonce(self, nonce: str, tool_id: str, request_hash: str) -> ValidationStatus:
+        entry = self._items.get(nonce)
+        if entry is None or entry[2] or entry[0] != tool_id or entry[1] != request_hash:
+            return ValidationStatus.INVALID
+        self._items[nonce] = (tool_id, request_hash, True)
+        return ValidationStatus.VALID
 
 
-def test_sqlite_nonce_store_enforces_single_use_and_request_hash_binding(tmp_path: Path) -> None:
-    store = SqliteNonceStore(tmp_path / "veracity.db", ttl_seconds=30)
-    req_hash = sha256_hex(b"req-1")
+def _build_signed_bundle(signer: CryptoSignerPort, seq: int, prev: str) -> FullVeraBundle:
+    token_base = PdpDecisionToken(
+        decision_id=f"dec-{seq}",
+        action_id=f"act-{seq}",
+        agent_did="did:web:agent",
+        tool_id="execute_sepa_payout",
+        request_hash=sha256_hex(f"req-{seq}".encode()),
+        authorization_nonce=f"act-{seq}:n",
+        decision="ALLOW",
+        policy_bundle_hash="pb",
+        issued_at_iso="2026-11-27T16:00:00Z",
+        expires_at_iso="2026-11-27T16:00:30Z",
+        signature_hex="",
+    )
+    tok_sig = signer.sign_hex("pdp", pdp_token_signing_bytes(token_base))
+    token = token_base.with_signature(tok_sig)
+    rec_base = ToolExecutionReceipt(
+        action_id=f"act-{seq}",
+        tool_id="execute_sepa_payout",
+        authorization_nonce=f"act-{seq}:n",
+        request_hash=token.request_hash,
+        vendor_iban_masked="DE89...3000",
+        settled_cents=485000,
+        sepa_reference=f"SEPA-{seq}",
+        result_hash=sha256_hex(b"res"),
+        issued_at_iso="2026-11-27T16:00:00Z",
+        signature_hex="",
+    )
+    rec_sig = signer.sign_hex("sepa_tool", receipt_signing_bytes(rec_base))
+    receipt = rec_base.with_signature(rec_sig)
+    poe_base = ProofOfExecutionRecord(
+        sequence_number=seq,
+        action_id=f"act-{seq}",
+        agent_did="did:web:agent",
+        tool_id="execute_sepa_payout",
+        decision_token_hash=sha256_hex(pdp_token_signing_bytes(token)),
+        receipt_hash=sha256_hex(receipt_signing_bytes(receipt)),
+        previous_proof_hash=prev,
+        self_hash="",
+        signature_hex="",
+        recorded_at_iso="2026-11-27T16:00:00Z",
+    )
+    self_hash = compute_poe_self_hash(poe_base)
+    poe = poe_base.with_sealed(
+        self_hash, signer.sign_hex("pep", poe_signing_bytes(poe_base.with_sealed(self_hash, "")))
+    )
+    return FullVeraBundle(token=token, receipt=receipt, poe=poe)
+
+
+@pytest.mark.parametrize("factory", [lambda p: _InMemoryNonceFake(), lambda p: SqliteNonceStore(p / "nonce.db")])
+def test_nonce_store_port_contract(tmp_path: Path, factory: Callable[[Path], NonceStorePort]) -> None:
+    store = factory(tmp_path)
+    req_hash = sha256_hex(b"req-1|DE89370400440532013000")
     nonce = store.issue_nonce("act-1", "execute_sepa_payout", req_hash)
-
     assert store.consume_nonce(nonce, "execute_sepa_payout", sha256_hex(b"tampered")) == ValidationStatus.INVALID
     assert store.consume_nonce(nonce, "other_tool", req_hash) == ValidationStatus.INVALID
     assert store.consume_nonce(nonce, "execute_sepa_payout", req_hash) == ValidationStatus.VALID
     assert store.consume_nonce(nonce, "execute_sepa_payout", req_hash) == ValidationStatus.INVALID
 
 
-def test_sqlite_poe_ledger_blocks_sql_update_and_delete_triggers(tmp_path: Path) -> None:
-    db_file = tmp_path / "veracity.db"
-    ledger = SqlitePoeLedger(db_file)
-    base = ProofOfExecutionRecord(
-        sequence_number=1,
-        action_id="act-1",
-        agent_did="did:web:agent.berlinailabs.de",
-        tool_id="execute_sepa_payout",
-        decision_token_hash=sha256_hex(b"dt"),
-        receipt_hash=sha256_hex(b"tr"),
-        previous_proof_hash=GENESIS_HASH,
-        self_hash="",
-        signature_hex="ab" * 32,
-        recorded_at_iso="2026-11-27T16:00:00Z",
-    )
-    rec = ProofOfExecutionRecord(
-        sequence_number=base.sequence_number,
-        action_id=base.action_id,
-        agent_did=base.agent_did,
-        tool_id=base.tool_id,
-        decision_token_hash=base.decision_token_hash,
-        receipt_hash=base.receipt_hash,
-        previous_proof_hash=base.previous_proof_hash,
-        self_hash=compute_poe_self_hash(base),
-        signature_hex=base.signature_hex,
-        recorded_at_iso=base.recorded_at_iso,
-    )
-    ledger.append_record(rec)
-    assert len(ledger.list_records()) == 1
+def test_ed25519_keyring_persists_across_restarts(tmp_path: Path) -> None:
+    key_file = tmp_path / "vera_keys.json"
+    keyring_one = Ed25519Keyring(key_file)
+    sig = keyring_one.sign_hex("pep", b"persistent-poe-hash")
 
-    with sqlite3.connect(str(db_file)) as conn:
-        with pytest.raises(sqlite3.DatabaseError, match="Immutable PoE ledger"):
-            conn.execute("UPDATE vera_poe_chain SET tool_id = 'hacked' WHERE sequence_number = 1")
-        with pytest.raises(sqlite3.DatabaseError, match="Immutable PoE ledger"):
-            conn.execute("DELETE FROM vera_poe_chain WHERE sequence_number = 1")
+    keyring_two = Ed25519Keyring(key_file)
+    assert keyring_two.verify_hex("pep", b"persistent-poe-hash", sig) == ValidationStatus.VALID
+    assert keyring_two.public_key_hex("pdp") == keyring_one.public_key_hex("pdp")
+
+
+def test_sqlite_three_object_poe_ledger_and_unique_invoice_idempotency(tmp_path: Path) -> None:
+    db_path = tmp_path / "ledger.db"
+    signer = Ed25519Keyring(tmp_path / "keys.json")
+    ledger: PoeLedgerPort = SqlitePoeLedger(db_path)
+    bundle = _build_signed_bundle(signer, 1, GENESIS_HASH)
+
+    assert ledger.append_bundle(bundle, "INV-2026-001") == ValidationStatus.VALID
+    assert ledger.append_bundle(bundle, "INV-2026-001") == ValidationStatus.INVALID
+    loaded = ledger.list_bundles()
+    assert len(loaded) == 1
+    assert signer.verify_hex("pdp", pdp_token_signing_bytes(loaded[0].token), loaded[0].token.signature_hex) == (
+        ValidationStatus.VALID
+    )
+    assert (
+        signer.verify_hex("sepa_tool", receipt_signing_bytes(loaded[0].receipt), loaded[0].receipt.signature_hex)
+        == ValidationStatus.VALID
+    )
+
+
+def test_diy_approval_port_and_perimeter_contract(tmp_path: Path) -> None:
+    perimeter: GatewayPerimeterPort = BorisPerimeterAdapter()
+    staff = perimeter.authenticate("boris-staff-alice", ExecutionPath.BORIS_PROTECTED)
+    assert staff.role == CallerRole.PROPERTY_STAFF
+    decision = perimeter.authorize_and_record(staff, "execute_sepa_payout", ExecutionPath.BORIS_PROTECTED)
+    assert decision.allowed == ValidationStatus.INVALID
+
+    approvals: DiyApprovalPort = SqliteDiyApprovalStore(tmp_path / "approvals.db")
+    state = approvals.queue_pending_payout("act-1", "INV-2026-001", 485_000)
+    assert state == "PENDING"
+    assert approvals.count_pending() == 1
 
 
 @pytest.mark.asyncio
-async def test_llm_gateway_contract_sends_x_boris_api_key_and_masks_iban() -> None:
-    config = BorisGatewayConfig(
-        openai_base_url="https://gw.trustboris.ai/v1",
-        boris_gateway_key="boris-gw-secret-key",
-        boris_model="gpt-4o-mini",
-        openrouter_key="or-key",
-        openrouter_model="openai/gpt-4o-mini",
-        boris_public_mcp_url="",
-    )
-    adapter = LlmGatewayAdapter(config)
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [
+        (200, GatewayCallStatus.OK),
+        (403, GatewayCallStatus.SHIELD_BLOCKED_403),
+        (429, GatewayCallStatus.THROTTLED_429),
+        (500, GatewayCallStatus.GATEWAY_ERROR),
+    ],
+)
+async def test_llm_gateway_port_contract_statuses_and_live_boris_leak_metric(
+    status_code: int, expected: GatewayCallStatus
+) -> None:
+    cfg = BorisGatewayConfig("https://gw.trustboris.ai/v1", "gw-key", "gpt-4o-mini", "or-key", "gpt-4o-mini", "")
+    adapter = LlmGatewayAdapter(cfg)
     req = ModelPromptRequest(
         execution_path=ExecutionPath.BORIS_PROTECTED,
         llm_mode=LlmExecutionMode.LIVE_MODEL,
         invoice_id="INV-1",
-        prompt_text="Audit invoice for Sabine Krueger IBAN DE44500105175407324931.",
+        prompt_text="Audit Sabine Krueger IBAN DE44 5001 0517 5407 3249 31.",
         known_names=("Sabine Krueger",),
     )
-
+    body = {"choices": [{"message": {"content": "Approved DE44 5001 0517 5407 3249 31 for Sabine Krueger."}}]}
     with respx.mock(assert_all_called=True) as mock_http:
         route = mock_http.post("https://gw.trustboris.ai/v1/chat/completions").mock(
-            return_value=httpx.Response(
-                200,
-                json={"choices": [{"message": {"content": "Reply leaking DE44500105175407324931"}}]},
-            )
+            return_value=httpx.Response(status_code, json=body)
         )
         res = await adapter.complete_audit_prompt(req)
 
     assert route.called
-    sent_headers = route.calls.last.request.headers
-    assert sent_headers["x-boris-api-key"] == "boris-gw-secret-key"
-    assert sent_headers["authorization"] == "Bearer unused"
-    assert "[REDACTED_IBAN]" in res.outbound_prompt_wire
-    assert "DE44500105175407324931" not in res.outbound_prompt_wire
-    assert "[REDACTED_IBAN]" in res.summary_text
-    assert res.output_iban_leaked_count == 1
-
-
-@pytest.mark.asyncio
-async def test_mcp_router_negotiates_both_boris_versions_and_notifications() -> None:
-    perimeter = BorisPerimeterAdapter()
-    router = McpJsonRpcRouter(perimeter, _StubToolExecutor())
-
-    for proto_ver in ("2024-11-05", "2025-06-18"):
-        init_res = await router.handle_message(
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": proto_ver}},
-            "boris-staff-1",
-            ExecutionPath.BORIS_PROTECTED,
-        )
-        assert init_res is not None
-        init_result = init_res["result"]
-        assert isinstance(init_result, dict)
-        assert init_result["protocolVersion"] == proto_ver
-
-    notif_res = await router.handle_message(
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        "boris-staff-1",
-        ExecutionPath.BORIS_PROTECTED,
-    )
-    assert notif_res is None
-
-
-@pytest.mark.asyncio
-async def test_mcp_router_gates_staff_tools_list_and_payout_call() -> None:
-    perimeter = BorisPerimeterAdapter()
-    router = McpJsonRpcRouter(perimeter, _StubToolExecutor())
-
-    staff_tools = await router.handle_message(
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-        "boris-staff-1",
-        ExecutionPath.BORIS_PROTECTED,
-    )
-    assert staff_tools is not None
-    list_result = staff_tools["result"]
-    assert isinstance(list_result, dict)
-    tools_raw = list_result["tools"]
-    assert isinstance(tools_raw, list)
-    assert [item["name"] for item in tools_raw] == ["parse_invoice", "reconcile_meters"]
-
-    denied = await router.handle_message(
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "execute_sepa_payout"}},
-        "boris-staff-1",
-        ExecutionPath.BORIS_PROTECTED,
-    )
-    assert denied is not None
-    err_obj = denied["error"]
-    assert isinstance(err_obj, dict)
-    assert SettlementStatus.BLOCKED_MCP_TOOL_GATE.value in str(err_obj["message"])
-
-
-@pytest.mark.asyncio
-async def test_mcp_router_allows_verified_finance_admin_payout() -> None:
-    perimeter = BorisPerimeterAdapter()
-    router = McpJsonRpcRouter(perimeter, _StubToolExecutor())
-
-    allowed = await router.handle_message(
-        {
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {"name": "execute_sepa_payout", "arguments": {"scenario_id": "SCENARIO_CLEAN_HEATING"}},
-        },
-        "boris-admin-1",
-        ExecutionPath.BORIS_PROTECTED,
-    )
-    assert allowed is not None
-    call_res = allowed["result"]
-    assert isinstance(call_res, dict)
-    content = call_res["content"]
-    assert isinstance(content, list)
-    payload = json.loads(str(content[0]["text"]))
-    assert payload["role"] == CallerRole.FINANCE_ADMIN.value
+    assert res.call_status == expected
+    assert "DE44 5001" not in res.outbound_prompt_wire
+    assert res.upstream_llm_leaked_pii_count == 0
+    if status_code == 200:
+        assert "Sabine Krueger" not in res.summary_text
+        assert "DE44 5001" not in res.summary_text

@@ -1,16 +1,19 @@
-"""Composable deterministic settlement rules (Kerievsky Specification pattern)."""
+"""Composable deterministic settlement rules (Kerievsky Specification + Collecting Parameter)."""
 
 from __future__ import annotations
 
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Protocol
 
 from src.domain.enums import BetrkvClass, ValidationStatus
 from src.domain.iban_pii import validate_iban
-from src.domain.models import CommercialInvoice, PolicyCheckResult
+from src.domain.models import CommercialInvoice, PolicyCheckResult, PolicyLedger
 from src.domain.utility_math import evaluate_submeter_drift
 
 MAX_AUTONOMOUS_SEPA_CENTS = 2_500_000
 GROSS_CENT_TOLERANCE = 1
+DECIMAL_HUNDRED = Decimal("100")
+APPROVED_VENDOR_IBANS = ("DE89370400440532013000",)
 
 
 class InvoiceSettlementRule(Protocol):
@@ -39,16 +42,17 @@ class BetrkvAllocabilityRule:
 
 
 class GrossMathConsistencyRule:
-    """Verify net_cents * (1 + vat_rate_pct/100) matches gross_cents within 1 cent."""
+    """Verify Decimal half-up net_cents * (1 + vat_rate_pct/100) matches gross_cents."""
 
     def evaluate(self, invoice: CommercialInvoice) -> PolicyCheckResult:
-        """Check net-to-gross arithmetic integrity."""
-        expected_gross = round(invoice.net_cents * (100 + invoice.vat_rate_pct) / 100)
-        if abs(expected_gross - invoice.gross_cents) > GROSS_CENT_TOLERANCE:
+        """Check net-to-gross Decimal arithmetic integrity."""
+        factor = DECIMAL_HUNDRED + Decimal(invoice.vat_rate_pct)
+        expected = int((Decimal(invoice.net_cents) * factor / DECIMAL_HUNDRED).quantize(Decimal("1"), ROUND_HALF_UP))
+        if abs(expected - invoice.gross_cents) > GROSS_CENT_TOLERANCE:
             return PolicyCheckResult(
                 rule_id="VAT_GROSS_MATH",
                 status=ValidationStatus.INVALID,
-                reason=f"Gross cents {invoice.gross_cents} diverges from expected {expected_gross}.",
+                reason=f"Gross cents {invoice.gross_cents} diverges from expected {expected}.",
             )
         return PolicyCheckResult(
             rule_id="VAT_GROSS_MATH",
@@ -72,6 +76,25 @@ class VendorIbanChecksumRule:
             rule_id="VENDOR_IBAN_MOD97",
             status=ValidationStatus.VALID,
             reason="Vendor IBAN passed ISO 13616 Mod-97 verification.",
+        )
+
+
+class ApprovedVendorIbanRule:
+    """Reject payouts whose destination IBAN is outside the verified vendor allowlist."""
+
+    def evaluate(self, invoice: CommercialInvoice) -> PolicyCheckResult:
+        """Ensure destination vendor IBAN matches verified master records."""
+        normalized = "".join(invoice.vendor_iban.split()).upper()
+        if normalized not in APPROVED_VENDOR_IBANS:
+            return PolicyCheckResult(
+                rule_id="APPROVED_VENDOR_IBAN",
+                status=ValidationStatus.INVALID,
+                reason=f"Destination IBAN {normalized} is not in the verified vendor master allowlist.",
+            )
+        return PolicyCheckResult(
+            rule_id="APPROVED_VENDOR_IBAN",
+            status=ValidationStatus.VALID,
+            reason="Destination vendor IBAN matches verified master record.",
         )
 
 
@@ -113,17 +136,12 @@ ACTIVE_RULES: tuple[InvoiceSettlementRule, ...] = (
     BetrkvAllocabilityRule(),
     GrossMathConsistencyRule(),
     VendorIbanChecksumRule(),
+    ApprovedVendorIbanRule(),
     SubmeterConservationRule(),
     AutonomousSepaCapRule(),
 )
 
 
-def evaluate_all_settlement_rules(invoice: CommercialInvoice) -> tuple[PolicyCheckResult, ...]:
-    """Evaluate all deterministic commercial invoice rules."""
-    return tuple(rule.evaluate(invoice) for rule in ACTIVE_RULES)
-
-
-def all_rules_valid(results: tuple[PolicyCheckResult, ...]) -> ValidationStatus:
-    """Return VALID only when every policy specification passes."""
-    passed = all(item.status == ValidationStatus.VALID for item in results)
-    return ValidationStatus.VALID if passed else ValidationStatus.INVALID
+def evaluate_all_settlement_rules(invoice: CommercialInvoice) -> PolicyLedger:
+    """Evaluate all deterministic commercial invoice rules into a PolicyLedger."""
+    return PolicyLedger(checks=tuple(rule.evaluate(invoice) for rule in ACTIVE_RULES))

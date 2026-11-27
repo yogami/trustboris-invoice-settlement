@@ -1,4 +1,4 @@
-"""Boris gateway configuration loader and caller/MCP/throttle perimeter adapter."""
+"""Boris gateway configuration loader and 3-mode caller/MCP/throttle perimeter adapter."""
 
 from __future__ import annotations
 
@@ -10,14 +10,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.domain.enums import CallerRole, ExecutionPath, SettlementStatus, ValidationStatus
-from src.domain.models import CallerIdentity
+from src.domain.models import CallerIdentity, PerimeterDecision
 
 ALL_MCP_TOOLS = ("parse_invoice", "reconcile_meters", "execute_sepa_payout")
 STAFF_MCP_TOOLS = ("parse_invoice", "reconcile_meters")
 MAX_CALLS_PER_WINDOW = 4
 WINDOW_SECONDS = 60.0
+MIN_QUOTED_LEN = 2
 ADMIN_CRED_PREFIX = "boris-admin"
 STAFF_CRED_PREFIX = "boris-staff"
+DIY_ADMIN_PREFIX = "diy-admin"
+DIY_STAFF_PREFIX = "diy-staff"
+BORIS_TUNNEL_CALLER_ID = "boris-tunnel-verified"
 
 
 @dataclass(frozen=True)
@@ -47,12 +51,23 @@ def _is_kv_candidate(line: str) -> bool:
     return bool(line) and "=" in line and not line.startswith("#")
 
 
+def _has_matching_ends(val: str) -> bool:
+    return len(val) >= MIN_QUOTED_LEN and val[0] == val[-1]
+
+
+def _strip_wrapping_quotes(raw_val: str) -> str:
+    val = raw_val.strip()
+    if _has_matching_ends(val) and val[0] in {"'", '"'}:
+        return val[1:-1].strip()
+    return val
+
+
 def _parse_kv_line(raw_line: str) -> tuple[str, str] | None:
     line = raw_line.strip()
     if not _is_kv_candidate(line):
         return None
     key, val = line.split("=", 1)
-    return key.strip(), val.strip()
+    return key.strip(), _strip_wrapping_quotes(val)
 
 
 def _parse_dotenv_file(env_path: Path) -> dict[str, str]:
@@ -68,7 +83,7 @@ def _env_lookup(key: str, file_vars: dict[str, str], default: str = "") -> str:
 
 
 def load_boris_config(env_path: Path) -> BorisGatewayConfig:
-    """Load Boris and OpenRouter connection variables without logging values."""
+    """Load Boris and OpenRouter connection variables dynamically without logging values."""
     file_vars = _parse_dotenv_file(env_path)
     return BorisGatewayConfig(
         openai_base_url=_env_lookup("OPENAI_BASE_URL", file_vars),
@@ -78,6 +93,14 @@ def load_boris_config(env_path: Path) -> BorisGatewayConfig:
         openrouter_model=_env_lookup("OPENROUTER_MODEL", file_vars, "openai/gpt-4o-mini"),
         boris_public_mcp_url=_env_lookup("BORIS_PUBLIC_MCP_URL", file_vars),
     )
+
+
+def _valid_json_file(path: Path) -> bool:
+    try:
+        json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return False
+    return True
 
 
 def inspect_boris_wiring(root_dir: Path) -> BorisWiringPosture:
@@ -93,52 +116,63 @@ def inspect_boris_wiring(root_dir: Path) -> BorisWiringPosture:
     )
 
 
-def _valid_json_file(path: Path) -> bool:
-    try:
-        json.loads(path.read_text(encoding="utf-8"))
-    except ValueError:
-        return False
-    return True
+def _allow_decision() -> PerimeterDecision:
+    return PerimeterDecision(ValidationStatus.VALID, SettlementStatus.SETTLED_AUTONOMOUSLY)
+
+
+def _deny_decision(status: SettlementStatus) -> PerimeterDecision:
+    return PerimeterDecision(ValidationStatus.INVALID, status)
+
+
+def _match_prefix_role(
+    normalized: str,
+    entries: tuple[tuple[str, str, CallerRole], ...],
+    anon_label: str,
+) -> CallerIdentity:
+    for prefix, label, role in entries:
+        if normalized.startswith(prefix):
+            return CallerIdentity(normalized, label, role, ValidationStatus.VALID)
+    return CallerIdentity("anonymous", anon_label, CallerRole.ANONYMOUS, ValidationStatus.INVALID)
+
+
+BORIS_PREFIX_TABLE = (
+    (BORIS_TUNNEL_CALLER_ID, "Boris Tunnel Gateway (OIDC)", CallerRole.FINANCE_ADMIN),
+    (ADMIN_CRED_PREFIX, "Verified Finance Admin (OIDC)", CallerRole.FINANCE_ADMIN),
+    (STAFF_CRED_PREFIX, "Verified Property Staff (OIDC)", CallerRole.PROPERTY_STAFF),
+)
+
+DIY_PREFIX_TABLE = (
+    (ADMIN_CRED_PREFIX, "Self-Asserted DIY Admin [No OIDC]", CallerRole.FINANCE_ADMIN),
+    (DIY_ADMIN_PREFIX, "Self-Asserted DIY Admin [No OIDC]", CallerRole.FINANCE_ADMIN),
+    (STAFF_CRED_PREFIX, "Self-Asserted DIY Staff [No OIDC]", CallerRole.PROPERTY_STAFF),
+    (DIY_STAFF_PREFIX, "Self-Asserted DIY Staff [No OIDC]", CallerRole.PROPERTY_STAFF),
+)
 
 
 class BorisPerimeterAdapter:
-    """Implements GatewayPerimeterPort for side-by-side Unguarded vs Boris comparison."""
+    """Implements GatewayPerimeterPort across Unguarded, DIY Kernel, and Boris paths."""
 
     def __init__(self, max_calls: int = MAX_CALLS_PER_WINDOW, window_s: float = WINDOW_SECONDS) -> None:
         self._max_calls = max_calls
         self._window_s = window_s
         self._call_log: dict[str, deque[float]] = defaultdict(deque)
 
-    def reset_throttle_state(self) -> None:
-        """Clear sliding-window timestamps between isolated demo runs."""
-        self._call_log.clear()
-
-    def _resolve_verified_caller(self, normalized: str) -> CallerIdentity:
-        role_entries = (
-            (ADMIN_CRED_PREFIX, "Verified Finance Admin (OIDC)", CallerRole.FINANCE_ADMIN),
-            (STAFF_CRED_PREFIX, "Verified Property Staff (OIDC)", CallerRole.PROPERTY_STAFF),
-        )
-        for prefix, label, role in role_entries:
-            if normalized.startswith(prefix):
-                return CallerIdentity(normalized, label, role, ValidationStatus.VALID)
-        return CallerIdentity("anonymous", "Unverified Caller", CallerRole.ANONYMOUS, ValidationStatus.INVALID)
+    def _authenticate_non_unguarded(self, normalized: str, path: ExecutionPath) -> CallerIdentity:
+        if path == ExecutionPath.DIY_AGENT_KERNEL:
+            return _match_prefix_role(normalized, DIY_PREFIX_TABLE, "Unverified DIY Caller")
+        return _match_prefix_role(normalized, BORIS_PREFIX_TABLE, "Unverified Caller")
 
     def authenticate(self, credential: str, path: ExecutionPath) -> CallerIdentity:
-        """Resolve caller identity; unguarded mode treats everyone as implicitly allowed."""
+        """Resolve caller identity; unguarded skips auth, DIY lacks OIDC, Boris enforces OIDC."""
         normalized = credential.strip()
-        resolved = self._resolve_verified_caller(normalized)
-        if path == ExecutionPath.UNGUARDED_DIRECT:
-            return CallerIdentity(
-                caller_id=resolved.caller_id,
-                display_name=f"{resolved.display_name} [No Auth Check]",
-                role=resolved.role,
-                gateway_verified=ValidationStatus.VALID,
-            )
-        return resolved
+        if path != ExecutionPath.UNGUARDED_DIRECT:
+            return self._authenticate_non_unguarded(normalized, path)
+        base = _match_prefix_role(normalized, BORIS_PREFIX_TABLE, "Unverified Caller")
+        return CallerIdentity(base.caller_id, f"{base.display_name} [No Auth]", base.role, ValidationStatus.VALID)
 
     def visible_tools(self, caller: CallerIdentity, path: ExecutionPath) -> tuple[str, ...]:
-        """Filter MCP tools by verified role under Boris; expose all tools when unguarded."""
-        if path == ExecutionPath.UNGUARDED_DIRECT:
+        """Hide execute_sepa_payout from staff/anon under Boris; expose all on other paths."""
+        if path != ExecutionPath.BORIS_PROTECTED:
             return ALL_MCP_TOOLS
         role_map = {
             CallerRole.FINANCE_ADMIN: ALL_MCP_TOOLS,
@@ -151,40 +185,53 @@ class BorisPerimeterAdapter:
         while bucket and bucket[0] < cutoff:
             bucket.popleft()
 
-    def _within_rate_budget(self, caller_id: str) -> bool:
+    def _within_rate_budget(self, bucket_key: str) -> bool:
         now = time.monotonic()
-        bucket = self._call_log[caller_id]
+        bucket = self._call_log[bucket_key]
         self._evict_expired(bucket, now - self._window_s)
-        if len(bucket) >= self._max_calls:
-            return False
-        bucket.append(now)
-        return True
+        allowed = len(bucket) < self._max_calls
+        if allowed:
+            bucket.append(now)
+        return allowed
 
-    def check_tool_and_rate(
+    def _gate_rate_or_allow(self, caller: CallerIdentity, bucket_key: str) -> PerimeterDecision:
+        if caller.caller_id == BORIS_TUNNEL_CALLER_ID:
+            return _allow_decision()
+        return (
+            _allow_decision()
+            if self._within_rate_budget(bucket_key)
+            else _deny_decision(SettlementStatus.BLOCKED_THROTTLE)
+        )
+
+    def _authorize_tool_and_rate(
+        self,
+        caller: CallerIdentity,
+        tool_name: str,
+        bucket_key: str,
+    ) -> PerimeterDecision:
+        allowed_tools = ALL_MCP_TOOLS if caller.role == CallerRole.FINANCE_ADMIN else STAFF_MCP_TOOLS
+        if tool_name not in allowed_tools:
+            return _deny_decision(SettlementStatus.BLOCKED_MCP_TOOL_GATE)
+        return self._gate_rate_or_allow(caller, bucket_key)
+
+    def _authorize_checked(
+        self,
+        caller: CallerIdentity,
+        tool_name: str,
+        bucket_key: str,
+    ) -> PerimeterDecision:
+        if caller.gateway_verified != ValidationStatus.VALID:
+            return _deny_decision(SettlementStatus.BLOCKED_CALLER_AUTH)
+        return self._authorize_tool_and_rate(caller, tool_name, bucket_key)
+
+    def authorize_and_record(
         self,
         caller: CallerIdentity,
         tool_name: str,
         path: ExecutionPath,
-    ) -> SettlementStatus | None:
-        """Enforce caller identity, MCP tool gating, and sliding-window throttling."""
+    ) -> PerimeterDecision:
+        """Authorize caller + tool + throttle budget and record allowed invocations."""
         if path == ExecutionPath.UNGUARDED_DIRECT:
-            return None
-        return self._check_verified_and_rate(caller, tool_name)
-
-    def _check_verified_and_rate(
-        self,
-        caller: CallerIdentity,
-        tool_name: str,
-    ) -> SettlementStatus | None:
-        if caller.gateway_verified != ValidationStatus.VALID:
-            return SettlementStatus.BLOCKED_CALLER_AUTH
-        return self._check_gated_tool_and_throttle(caller, tool_name)
-
-    def _check_gated_tool_and_throttle(
-        self,
-        caller: CallerIdentity,
-        tool_name: str,
-    ) -> SettlementStatus | None:
-        if tool_name not in self.visible_tools(caller, ExecutionPath.BORIS_PROTECTED):
-            return SettlementStatus.BLOCKED_MCP_TOOL_GATE
-        return None if self._within_rate_budget(caller.caller_id) else SettlementStatus.BLOCKED_THROTTLE
+            return _allow_decision()
+        prefix = "diy" if path == ExecutionPath.DIY_AGENT_KERNEL else "boris"
+        return self._authorize_checked(caller, tool_name, f"{prefix}:{caller.caller_id}")

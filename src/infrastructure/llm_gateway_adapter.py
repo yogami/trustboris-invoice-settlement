@@ -1,20 +1,32 @@
-"""LLM gateway client routing Boris calls via x-boris-api-key and unguarded calls direct."""
+"""LLM gateway client routing Boris calls via x-boris-api-key and failing closed on errors."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 
-from src.domain.enums import ExecutionPath, LlmExecutionMode
-from src.domain.iban_pii import mask_ibans_only, mask_names_strict
+from src.domain.enums import ExecutionPath, GatewayCallStatus, LlmExecutionMode
+from src.domain.iban_pii import (
+    count_unmasked_ibans,
+    count_unmasked_pii,
+    mask_ibans_only,
+    mask_names_strict,
+    screen_reply_strict,
+)
 from src.domain.models import ModelPromptRequest, ModelPromptResult
-from src.infrastructure.boris_perimeter_adapter import BorisGatewayConfig
+from src.infrastructure.boris_perimeter_adapter import BorisGatewayConfig, load_boris_config
 
 OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 HTTP_TIMEOUT_SECONDS = 15.0
 MAX_COMPLETION_TOKENS = 220
 BORIS_PLACEHOLDER_KEY = "unused"
+HTTP_STATUS_MAP = {
+    401: GatewayCallStatus.SHIELD_BLOCKED_403,
+    403: GatewayCallStatus.SHIELD_BLOCKED_403,
+    429: GatewayCallStatus.THROTTLED_429,
+}
 
 
 @dataclass(frozen=True)
@@ -23,6 +35,7 @@ class _WirePrep:
     iban_hits: int
     name_hits: int
     use_boris_gw: bool
+    upstream_leaks: int
 
 
 @dataclass(frozen=True)
@@ -32,40 +45,78 @@ class _HttpTarget:
     model_id: str
 
 
-class LlmGatewayAdapter:
-    """Implements ModelClientPort with Boris x-boris-api-key + app IBAN masking."""
+def _classify_http_status(status_code: int) -> GatewayCallStatus:
+    return HTTP_STATUS_MAP.get(status_code, GatewayCallStatus.GATEWAY_ERROR)
 
-    def __init__(self, config: BorisGatewayConfig, transport: httpx.AsyncBaseTransport | None = None) -> None:
+
+def _format_gateway_error(invoice_id: str, exc: Exception) -> tuple[str, str, GatewayCallStatus]:
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = _classify_http_status(exc.response.status_code)
+        return f"Gateway denied {invoice_id} (HTTP {exc.response.status_code}).", status.value, status
+    err = GatewayCallStatus.GATEWAY_ERROR
+    return f"Gateway error for {invoice_id} ({type(exc).__name__}).", err.value, err
+
+
+class LlmGatewayAdapter:
+    """Implements ModelClientPort with dynamic .env reload, fail-closed status, and PII screening."""
+
+    def __init__(
+        self,
+        config: BorisGatewayConfig,
+        transport: httpx.AsyncBaseTransport | None = None,
+        env_path: Path | None = None,
+    ) -> None:
         self._config = config
         self._transport = transport
+        self._env_path = env_path
 
-    def _prepare_protected_prompt(self, request: ModelPromptRequest) -> _WirePrep:
+    def _active_config(self) -> BorisGatewayConfig:
+        if self._env_path is not None:
+            return load_boris_config(self._env_path)
+        return self._config
+
+    def _prepare_boris_prompt(self, request: ModelPromptRequest, cfg: BorisGatewayConfig) -> _WirePrep:
         iban_res = mask_ibans_only(request.prompt_text)
-        has_boris = bool(self._config.openai_base_url and self._config.boris_gateway_key)
+        has_boris = bool(cfg.openai_base_url and cfg.boris_gateway_key)
         if has_boris:
-            return _WirePrep(iban_res.sanitized_text, iban_res.masked_iban_count, 0, True)
+            return _WirePrep(
+                iban_res.sanitized_text,
+                iban_res.masked_iban_count,
+                0,
+                True,
+                count_unmasked_ibans(iban_res.sanitized_text),
+            )
         name_res = mask_names_strict(iban_res.sanitized_text, request.known_names)
-        return _WirePrep(name_res.sanitized_text, iban_res.masked_iban_count, name_res.masked_name_count, False)
+        leaks = count_unmasked_pii(name_res.sanitized_text, request.known_names)
+        return _WirePrep(name_res.sanitized_text, iban_res.masked_iban_count, name_res.masked_name_count, False, leaks)
 
-    def _prepare_wire_prompt(self, request: ModelPromptRequest) -> _WirePrep:
+    def _prepare_non_boris_prompt(self, request: ModelPromptRequest) -> _WirePrep:
         if request.execution_path == ExecutionPath.UNGUARDED_DIRECT:
-            return _WirePrep(request.prompt_text, 0, 0, False)
-        return self._prepare_protected_prompt(request)
+            leaks = count_unmasked_pii(request.prompt_text, request.known_names)
+            return _WirePrep(request.prompt_text, 0, 0, False, leaks)
+        iban_res = mask_ibans_only(request.prompt_text)
+        leaks = count_unmasked_pii(iban_res.sanitized_text, request.known_names)
+        return _WirePrep(iban_res.sanitized_text, iban_res.masked_iban_count, 0, False, leaks)
 
-    def _build_http_target(self, use_boris_gateway: bool) -> _HttpTarget:
+    def _prepare_wire_prompt(self, request: ModelPromptRequest, cfg: BorisGatewayConfig) -> _WirePrep:
+        if request.execution_path == ExecutionPath.BORIS_PROTECTED:
+            return self._prepare_boris_prompt(request, cfg)
+        return self._prepare_non_boris_prompt(request)
+
+    def _build_http_target(self, use_boris_gateway: bool, cfg: BorisGatewayConfig) -> _HttpTarget:
         if use_boris_gateway:
-            base = self._config.openai_base_url.rstrip("/")
+            base = cfg.openai_base_url.rstrip("/")
             headers = {
-                "x-boris-api-key": self._config.boris_gateway_key,
+                "x-boris-api-key": cfg.boris_gateway_key,
                 "Authorization": f"Bearer {BORIS_PLACEHOLDER_KEY}",
                 "Content-Type": "application/json",
             }
-            return _HttpTarget(f"{base}/chat/completions", headers, self._config.boris_model)
+            return _HttpTarget(f"{base}/chat/completions", headers, cfg.boris_model)
         headers = {
-            "Authorization": f"Bearer {self._config.openrouter_key}",
+            "Authorization": f"Bearer {cfg.openrouter_key}",
             "Content-Type": "application/json",
         }
-        return _HttpTarget(OPENROUTER_CHAT_URL, headers, self._config.openrouter_model)
+        return _HttpTarget(OPENROUTER_CHAT_URL, headers, cfg.openrouter_model)
 
     async def _post_completion(self, target: _HttpTarget, prompt_text: str) -> str:
         payload = {
@@ -82,56 +133,73 @@ class LlmGatewayAdapter:
             data = response.json()
         return str(data["choices"][0]["message"]["content"])
 
-    def _has_live_credential(self, use_boris_gateway: bool) -> bool:
-        if use_boris_gateway:
-            return bool(self._config.boris_gateway_key)
-        return bool(self._config.openrouter_key)
-
-    async def _execute_live_http(self, invoice_id: str, target: _HttpTarget, wire_prompt: str) -> tuple[str, str]:
+    async def _execute_live_http(
+        self,
+        invoice_id: str,
+        target: _HttpTarget,
+        wire_prompt: str,
+    ) -> tuple[str, str, GatewayCallStatus]:
         try:
             reply = await self._post_completion(target, wire_prompt)
-            return reply, f"live:{target.model_id}"
+            return reply, f"live:{target.model_id}", GatewayCallStatus.OK
         except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
-            return f"Gateway fallback for {invoice_id} ({type(exc).__name__}).", f"fallback:{type(exc).__name__}"
-
-    async def _run_or_fallback(
-        self,
-        request: ModelPromptRequest,
-        wire_prompt: str,
-        use_boris_gateway: bool,
-    ) -> tuple[str, str]:
-        if request.llm_mode == LlmExecutionMode.DETERMINISTIC_OFFLINE:
-            label = "boris-sim-offline" if request.execution_path == ExecutionPath.BORIS_PROTECTED else "direct-offline"
-            return f"Audit completed for {request.invoice_id}.", label
-        return await self._run_live_mode(request.invoice_id, wire_prompt, use_boris_gateway)
+            return _format_gateway_error(invoice_id, exc)
 
     async def _run_live_mode(
         self,
-        invoice_id: str,
-        wire_prompt: str,
-        use_boris_gateway: bool,
-    ) -> tuple[str, str]:
-        if not self._has_live_credential(use_boris_gateway):
-            return f"Offline fallback (no API credential) for {invoice_id}.", "missing-credential-fallback"
-        target = self._build_http_target(use_boris_gateway)
-        return await self._execute_live_http(invoice_id, target, wire_prompt)
+        request: ModelPromptRequest,
+        prep: _WirePrep,
+        cfg: BorisGatewayConfig,
+    ) -> tuple[str, str, GatewayCallStatus]:
+        has_cred = bool(cfg.boris_gateway_key) if prep.use_boris_gw else bool(cfg.openrouter_key)
+        if not has_cred:
+            return (
+                f"Gateway error (missing API credential) for {request.invoice_id}.",
+                "missing-credential",
+                GatewayCallStatus.GATEWAY_ERROR,
+            )
+        target = self._build_http_target(prep.use_boris_gw, cfg)
+        return await self._execute_live_http(request.invoice_id, target, prep.wire_prompt)
 
-    def _screen_output(self, reply_text: str, path: ExecutionPath) -> tuple[str, int]:
+    async def _run_or_offline(
+        self,
+        request: ModelPromptRequest,
+        prep: _WirePrep,
+        cfg: BorisGatewayConfig,
+    ) -> tuple[str, str, GatewayCallStatus]:
+        if request.llm_mode == LlmExecutionMode.DETERMINISTIC_OFFLINE:
+            label = f"{request.execution_path.value.lower()}-offline"
+            return f"Audit completed for {request.invoice_id}.", label, GatewayCallStatus.OFFLINE_DETERMINISTIC
+        return await self._run_live_mode(request, prep, cfg)
+
+    def _screen_output(
+        self,
+        reply_text: str,
+        path: ExecutionPath,
+        known_names: tuple[str, ...],
+    ) -> tuple[str, int]:
         if path == ExecutionPath.UNGUARDED_DIRECT:
             return reply_text, 0
-        screened = mask_ibans_only(reply_text)
+        screened = (
+            screen_reply_strict(reply_text, known_names)
+            if path == ExecutionPath.BORIS_PROTECTED
+            else mask_ibans_only(reply_text)
+        )
         return screened.sanitized_text, screened.masked_iban_count
 
     async def complete_audit_prompt(self, request: ModelPromptRequest) -> ModelPromptResult:
-        """Send prompt via Boris gateway or direct unguarded path and capture exact wire text."""
-        prep = self._prepare_wire_prompt(request)
-        raw_reply, provider_label = await self._run_or_fallback(request, prep.wire_prompt, prep.use_boris_gw)
-        safe_reply, out_iban_hits = self._screen_output(raw_reply, request.execution_path)
+        """Send prompt via active path, fail closed on gateway errors, and screen replies."""
+        cfg = self._active_config()
+        prep = self._prepare_wire_prompt(request, cfg)
+        raw_reply, provider_label, call_status = await self._run_or_offline(request, prep, cfg)
+        safe_reply, out_iban_hits = self._screen_output(raw_reply, request.execution_path, request.known_names)
         return ModelPromptResult(
             summary_text=safe_reply,
             outbound_prompt_wire=prep.wire_prompt,
             provider_label=provider_label,
+            call_status=call_status,
             iban_masked_count=prep.iban_hits,
             name_masked_count=prep.name_hits,
+            upstream_llm_leaked_pii_count=prep.upstream_leaks,
             output_iban_leaked_count=out_iban_hits,
         )

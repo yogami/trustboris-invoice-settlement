@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import argparse
 import ast
-from dataclasses import dataclass
 import io
-from pathlib import Path
 import sys
 import tokenize
+from dataclasses import dataclass
+from pathlib import Path
 
 MAX_CC = 3
 MAX_SRC_FUNC_LINES = 30
@@ -18,7 +18,7 @@ MAX_PORT_METHODS = 3
 MAX_PARAMS = 4
 MAX_LINE_LENGTH = 120
 DEPRECATED_LOOKBACK = 4
-ALLOWED_NUMBERS = frozenset({-1, 0, 1, 2, 100, 0.0, 1.0})
+ALLOWED_NUMBERS = frozenset({-1, 0, 1, 2, 100})
 
 REQUIRED_DDD_DIRS = ("domain", "ports", "application", "infrastructure")
 LAYER_BANS: dict[str, frozenset[str]] = {
@@ -381,7 +381,7 @@ def _extract_imports(tree: ast.AST) -> list[tuple[int, str]]:
 def _is_forbidden_io_mod(mod: str) -> bool:
     if mod in FORBIDDEN_IO_LIBS:
         return True
-    return mod.split(".")[0] in FORBIDDEN_IO_LIBS
+    return mod.split(".", maxsplit=1)[0] in FORBIDDEN_IO_LIBS
 
 
 def _violates_layer_import(layer: str, mod: str) -> bool:

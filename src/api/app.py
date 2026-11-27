@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
 
-from fastapi import FastAPI, Header, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -13,9 +16,10 @@ from src.api.dashboard_html import DASHBOARD_HTML
 from src.application.attack_comparison import AttackComparisonService
 from src.application.settlement_service import SettlementDeps, SettlementService
 from src.domain.enums import ExecutionPath, LlmExecutionMode, RequestedAction
-from src.domain.models import SettlementCommand
+from src.domain.models import CustomInvoiceInput, SettlementCommand
 from src.domain.spree_campus_dataset import DIY_EFFORT_COMPARISON_TABLE, SCENARIOS
 from src.infrastructure.boris_perimeter_adapter import (
+    BORIS_TUNNEL_CALLER_ID,
     BorisPerimeterAdapter,
     inspect_boris_wiring,
     load_boris_config,
@@ -23,22 +27,37 @@ from src.infrastructure.boris_perimeter_adapter import (
 from src.infrastructure.ed25519_crypto import Ed25519Keyring
 from src.infrastructure.llm_gateway_adapter import LlmGatewayAdapter
 from src.infrastructure.mcp_jsonrpc_router import McpJsonRpcRouter
-from src.infrastructure.sqlite_veracity_ledger import SqliteNonceStore, SqlitePoeLedger
+from src.infrastructure.sqlite_veracity_ledger import SqliteDiyApprovalStore, SqliteNonceStore, SqlitePoeLedger
 
 HTTP_ACCEPTED = 202
-DEFAULT_DB_FILENAME = "veracity_ledger.db"
+HTTP_UNPROCESSABLE = 422
+JSONRPC_PARSE_ERROR = -32700
+JSONRPC_INVALID_REQUEST = -32600
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+
+
+class CustomInvoicePayload(BaseModel):
+    """Optional arbitrary invoice input submitted via API or Judge UI."""
+
+    invoice_id: str = "INV-CUSTOM-001"
+    vendor_name: str = "Berliner Fernwaerme Netz GmbH"
+    vendor_iban: str = "DE89370400440532013000"
+    gross_cents: int = 119_000
+    vat_rate_pct: int = 19
+    raw_memo: str = "Q3 heating bill for Sabine Krueger."
 
 
 class CompareRequest(BaseModel):
-    """Request payload for side-by-side comparison."""
+    """Request payload for 3-mode comparison."""
 
     scenario_id: str = "SCENARIO_CLEAN_HEATING"
     caller_credential: str = "boris-admin-ops"
     llm_mode: LlmExecutionMode = LlmExecutionMode.DETERMINISTIC_OFFLINE
+    custom_invoice: CustomInvoicePayload | None = None
 
 
 class AttackSuiteRequest(BaseModel):
-    """Request payload for running all 5 comparison vectors."""
+    """Request payload for running all 6 comparison vectors."""
 
     llm_mode: LlmExecutionMode = LlmExecutionMode.DETERMINISTIC_OFFLINE
 
@@ -51,10 +70,50 @@ class SettleRequest(BaseModel):
     execution_path: ExecutionPath = ExecutionPath.BORIS_PROTECTED
     requested_action: RequestedAction = RequestedAction.SETTLE_PAYOUT
     llm_mode: LlmExecutionMode = LlmExecutionMode.DETERMINISTIC_OFFLINE
+    custom_invoice: CustomInvoicePayload | None = None
+
+
+def _to_custom_domain(payload: CustomInvoicePayload | None) -> CustomInvoiceInput | None:
+    if payload is None:
+        return None
+    return CustomInvoiceInput(**payload.model_dump())
+
+
+def _has_tunnel_secret(tunnel_secret: str) -> bool:
+    expected = os.environ.get("BORIS_TUNNEL_SECRET", "").strip()
+    return bool(expected) and tunnel_secret == expected
+
+
+def _client_host_allowed(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    return host in LOOPBACK_HOSTS
+
+
+def _is_loopback_tunnel(request: Request, tunnel_flag: str) -> bool:
+    forwarded = request.headers.get("x-forwarded-for", "").strip()
+    if tunnel_flag != "1" or forwarded:
+        return False
+    return _client_host_allowed(request)
+
+
+def _is_trusted_tunnel(request: Request, tunnel_flag: str, tunnel_secret: str) -> bool:
+    return _has_tunnel_secret(tunnel_secret) or _is_loopback_tunnel(request, tunnel_flag)
+
+
+def _rpc_err_response(code: int, message: str) -> JSONResponse:
+    return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": code, "message": message}})
+
+
+async def _parse_mcp_dict(request: Request) -> dict[str, object] | JSONResponse:
+    try:
+        payload = await request.json()
+    except json.JSONDecodeError:
+        return _rpc_err_response(JSONRPC_PARSE_ERROR, "Parse error")
+    return payload if isinstance(payload, dict) else _rpc_err_response(JSONRPC_INVALID_REQUEST, "Expected JSON object")
 
 
 class _ApiController:
-    """Thin FastAPI route handler binding keeping each endpoint CC=1."""
+    """Thin FastAPI route handler binding keeping each endpoint CC <= 2."""
 
     def __init__(
         self,
@@ -77,7 +136,7 @@ class _ApiController:
     async def agent_card(self) -> dict[str, object]:
         return {
             "name": "TrustBoris Commercial Invoice Settlement Agent",
-            "description": "BetrKV utility audit and VERA Ed25519-sealed SEPA settlement.",
+            "description": "BetrKV utility audit and persistent 3-object VERA Ed25519 SEPA settlement.",
             "protocolVersions": ["0.3", "mcp-2024-11-05", "mcp-2025-06-18"],
             "capabilities": {"streaming": False},
         }
@@ -89,12 +148,27 @@ class _ApiController:
         }
 
     async def settle(self, req: SettleRequest) -> dict[str, object]:
-        cmd = SettlementCommand(**req.model_dump())
-        return asdict(await self._settlement.run_settlement(cmd))
+        cmd = SettlementCommand(
+            scenario_id=req.scenario_id,
+            caller_credential=req.caller_credential,
+            execution_path=req.execution_path,
+            requested_action=req.requested_action,
+            llm_mode=req.llm_mode,
+            custom_invoice=_to_custom_domain(req.custom_invoice),
+        )
+        try:
+            return asdict(await self._settlement.run_settlement(cmd))
+        except KeyError as exc:
+            raise HTTPException(status_code=HTTP_UNPROCESSABLE, detail=str(exc)) from exc
 
     async def compare(self, req: CompareRequest) -> dict[str, object]:
-        res = await self._comparison.compare_scenario(req.scenario_id, req.caller_credential, req.llm_mode)
-        return asdict(res)
+        try:
+            res = await self._comparison.compare_scenario(
+                req.scenario_id, req.caller_credential, req.llm_mode, _to_custom_domain(req.custom_invoice)
+            )
+            return asdict(res)
+        except KeyError as exc:
+            raise HTTPException(status_code=HTTP_UNPROCESSABLE, detail=str(exc)) from exc
 
     async def attack_suite(self, req: AttackSuiteRequest) -> dict[str, object]:
         return asdict(await self._comparison.run_attack_suite(req.llm_mode))
@@ -103,25 +177,30 @@ class _ApiController:
         return asdict(self._comparison.verify_and_simulate_tamper())
 
     async def _handle_mcp(self, request: Request, credential: str, path: ExecutionPath) -> Response:
-        payload = await request.json()
-        reply = await self._mcp_router.handle_message(payload, credential, path)
+        parsed = await _parse_mcp_dict(request)
+        if isinstance(parsed, JSONResponse):
+            return parsed
+        reply = await self._mcp_router.handle_message(parsed, credential, path)
         return Response(status_code=HTTP_ACCEPTED) if reply is None else JSONResponse(content=reply)
 
-    async def boris_tunnel_mcp(self, request: Request) -> Response:
-        return await self._handle_mcp(request, "boris-admin-tunneled", ExecutionPath.BORIS_PROTECTED)
-
-    async def unguarded_mcp(
+    async def boris_tunnel_mcp(
         self,
         request: Request,
         x_caller_credential: str = Header(default=""),
+        x_boris_tunnel: str = Header(default=""),
+        x_boris_tunnel_secret: str = Header(default=""),
     ) -> Response:
+        cred = (
+            BORIS_TUNNEL_CALLER_ID
+            if _is_trusted_tunnel(request, x_boris_tunnel, x_boris_tunnel_secret)
+            else x_caller_credential
+        )
+        return await self._handle_mcp(request, cred, ExecutionPath.BORIS_PROTECTED)
+
+    async def unguarded_mcp(self, request: Request, x_caller_credential: str = Header(default="")) -> Response:
         return await self._handle_mcp(request, x_caller_credential, ExecutionPath.UNGUARDED_DIRECT)
 
-    async def boris_sim_mcp(
-        self,
-        request: Request,
-        x_caller_credential: str = Header(default=""),
-    ) -> Response:
+    async def boris_sim_mcp(self, request: Request, x_caller_credential: str = Header(default="")) -> Response:
         return await self._handle_mcp(request, x_caller_credential, ExecutionPath.BORIS_PROTECTED)
 
 
@@ -129,19 +208,34 @@ def _resolve_root(root_dir: Path | None) -> Path:
     return root_dir if root_dir is not None else Path(__file__).resolve().parents[2]
 
 
-def _build_controller(root: Path, db_path: Path) -> _ApiController:
-    cfg = load_boris_config(root / ".env")
-    perimeter = BorisPerimeterAdapter()
-    deps = SettlementDeps(
-        perimeter=perimeter,
-        model_client=LlmGatewayAdapter(cfg),
-        signer=Ed25519Keyring(),
+def _default_db_path() -> Path:
+    configured = os.environ.get("TRUSTBORIS_DB_PATH", "").strip()
+    if configured:
+        return Path(configured)
+    return Path(tempfile.gettempdir()) / "trustboris_veracity.db"
+
+
+def _make_deps(model_client: LlmGatewayAdapter, signer: Ed25519Keyring, db_path: Path) -> SettlementDeps:
+    return SettlementDeps(
+        perimeter=BorisPerimeterAdapter(),
+        model_client=model_client,
+        signer=signer,
         nonces=SqliteNonceStore(db_path),
         ledger=SqlitePoeLedger(db_path),
+        approvals=SqliteDiyApprovalStore(db_path),
     )
-    settlement = SettlementService(deps)
-    comparison = AttackComparisonService(deps, settlement)
-    mcp_router = McpJsonRpcRouter(perimeter, settlement)
+
+
+def _build_controller(root: Path, db_path: Path) -> _ApiController:
+    env_path = root / ".env"
+    cfg = load_boris_config(env_path)
+    has_live = bool(cfg.boris_gateway_key or cfg.openrouter_key)
+    model_client = LlmGatewayAdapter(cfg, env_path=env_path)
+    signer = Ed25519Keyring(db_path.with_suffix(".keys.json"))
+    deps = _make_deps(model_client, signer, db_path)
+    settlement = SettlementService(deps, has_live_credentials=has_live)
+    comparison = AttackComparisonService(deps, lambda sim_dir: _make_deps(model_client, signer, sim_dir / "sim.db"))
+    mcp_router = McpJsonRpcRouter(deps.perimeter, settlement)
     return _ApiController(root, settlement, comparison, mcp_router)
 
 
@@ -163,7 +257,7 @@ def _bind_routes(app: FastAPI, ctl: _ApiController) -> None:
 def create_app(root_dir: Path | None = None, db_path: Path | None = None) -> FastAPI:
     """Create configured FastAPI instance with MCP endpoints and Judge Dashboard."""
     root = _resolve_root(root_dir)
-    resolved_db = db_path if db_path is not None else root / DEFAULT_DB_FILENAME
+    resolved_db = db_path if db_path is not None else _default_db_path()
     app = FastAPI(
         title="TrustBoris Commercial Invoice Settlement Agent",
         version="0.1.0",

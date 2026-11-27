@@ -72,8 +72,13 @@ def allocate_hamilton_cents(
     return _zip_allocated_shares(weighted_slices, floors)
 
 
+def _distinct_space_area_sum(leases: tuple[TenantLeaseSlice, ...]) -> int:
+    area_by_space = {lease.space_id: lease.area_sqm for lease in leases}
+    return sum(area_by_space.values())
+
+
 def _compute_vacancy_weight(leases: tuple[TenantLeaseSlice, ...]) -> int:
-    total_area = sum(lease.area_sqm for lease in leases)
+    total_area = _distinct_space_area_sum(leases)
     capacity_sqm_days = total_area * BILLING_YEAR_DAYS
     leased_sqm_days = sum(lease.area_sqm * lease.active_days for lease in leases)
     return max(0, capacity_sqm_days - leased_sqm_days)
@@ -96,22 +101,22 @@ def _vat_status_map(leases: tuple[TenantLeaseSlice, ...]) -> dict[str, VatStatus
 def _build_tenant_share(
     tenant_id: str,
     net_cents: int,
-    gross_cents: int,
+    vat_cents: int,
     vat_status: VatStatus,
 ) -> TenantAllocationShare:
+    total = net_cents + vat_cents
     if vat_status == VatStatus.EXEMPT_MEDICAL:
         return TenantAllocationShare(
             tenant_id=tenant_id,
-            allocated_net_cents=gross_cents,
+            allocated_net_cents=total,
             allocated_vat_cents=0,
-            total_payable_cents=gross_cents,
+            total_payable_cents=total,
         )
-    vat_cents = gross_cents - net_cents
     return TenantAllocationShare(
         tenant_id=tenant_id,
         allocated_net_cents=net_cents,
         allocated_vat_cents=vat_cents,
-        total_payable_cents=gross_cents,
+        total_payable_cents=total,
     )
 
 
@@ -119,12 +124,13 @@ def allocate_commercial_vat_shares(
     invoice: CommercialInvoice,
     leases: tuple[TenantLeaseSlice, ...],
 ) -> tuple[TenantAllocationShare, ...]:
-    """Allocate net and gross cents across tenants plus landlord vacancy using § 9 UStG rules."""
+    """Allocate net and VAT cents across distinct leases and vacancy under § 9 UStG."""
     weights = _build_weighted_slices(leases)
+    vat_pool = max(0, invoice.gross_cents - invoice.net_cents)
     net_map = dict(allocate_hamilton_cents(invoice.net_cents, weights))
-    gross_map = dict(allocate_hamilton_cents(invoice.gross_cents, weights))
+    vat_map = dict(allocate_hamilton_cents(vat_pool, weights))
     vat_lookup = _vat_status_map(leases)
-    return tuple(_build_tenant_share(key, net_map[key], gross_map[key], vat_lookup[key]) for key, _ in weights)
+    return tuple(_build_tenant_share(key, net_map[key], vat_map[key], vat_lookup[key]) for key, _ in weights)
 
 
 def _drift_tolerance_pct(kind: UtilityKind) -> Decimal:
