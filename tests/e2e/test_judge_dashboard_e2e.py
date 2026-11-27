@@ -102,6 +102,16 @@ def test_http_mcp_handshake_tools_and_agent_card(live_server_url: str) -> None:
     assert "tenant_shares" in reconcile.json()["result"]["content"][0]["text"]
 
 
+def _verify_custom_idempotent_settlement(page: Page) -> None:
+    custom_id = f"INV-E2E-{time.time_ns()}"
+    page.select_option("#scenarioSelect", "CUSTOM_INVOICE")
+    page.fill("#customInvoiceId", custom_id)
+    page.click("#runSettleBtn")
+    expect(page.locator("#bStatus")).to_have_text("SETTLED_AUTONOMOUSLY")
+    page.click("#runSettleBtn")
+    expect(page.locator("#bStatus")).to_have_text("BLOCKED_DUPLICATE_INVOICE")
+
+
 def test_dashboard_three_modes_custom_invoice_and_tamper(page: Page, live_server_url: str) -> None:
     page.goto(live_server_url, wait_until="networkidle")
     page.select_option("#callerSelect", "boris-staff-alice")
@@ -117,7 +127,7 @@ def test_dashboard_three_modes_custom_invoice_and_tamper(page: Page, live_server
     expect(page.locator("#bWire")).to_contain_text("[REDACTED_IBAN]")
     assert "DE44500105175407324931" not in page.locator("#bWire").inner_text()
 
-    page.click("#runSettleBtn")
+    _verify_custom_idempotent_settlement(page)
     page.click("#verifyLedgerBtn")
     expect(page.locator("#ledgerStatus")).to_contain_text("VALID")
     expect(page.locator("#tamperStatus")).to_contain_text("INVALID")
