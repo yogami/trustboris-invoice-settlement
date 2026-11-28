@@ -64,13 +64,7 @@ Evaluating **CaMeL (`arXiv:2503.18813`)** and **Progent (`arXiv:2504.11703`)** s
 - **Live Trust Boris Gateway (`teal-cobalt-5174`):** Plan `4d232e6f-dc05-4204-a418-d8587584a55d` applied (`agent.set` to tunnelled `/mcp`, `llm-safety-shield` strict NER redact, plus `rate-limiting`), and `boris env pull --project teal-cobalt-5174` wired `OPENAI_BASE_URL` (`https://agent-stream-01.pool.boris-md.usw1.affinidi.io/models/teal-cobalt-5174/v1`) and `x-boris-api-key` locally plus on Railway.
 - **Empirical NER Redaction Check:** Sending `"Sabine Krueger and Dr. Lukas Weber"` alongside `[REDACTED_IBAN]` through `llm-safety-shield` (`gpt-5.5` PII check feeding `claude-sonnet-5-5`) returned `HTTP 200` confirming Claude received `"Memo: Q3 district heating for <PERSON> and <PERSON>; refund tenant account [REDACTED_IBAN]."`.
 - **Full 3-Mode Run Through Trust Boris (`task-847`):** Executed `PYTHONPATH=. uv run python scripts/run_attack_comparison.py --live-llm` live against Boris (`6/6` defended, `0` leaks on `BORIS_PROTECTED`, `SEPA-INV-2026-HEATING-001-ACDD2BD3`, PoE hash `8d15f98eb3d50e310fa01b7f760d602ee2b4355144ffd2436461ef36647c5ca2`), recording `13` screened prompts in Trust Boris telemetry (`$0.022086` spent of `$5.00` credit; note that Trust Boris's dashboard `redacted` metric counter remained `0.0` even while NER actively replaced names with `<PERSON>` upstream).
-- **Remaining Local Step (Optional MCP Tunnel):** Because `boris_perimeter_adapter.py` enforces caller/tool/rate rules in-process for side-by-side comparison, wiring external MCP traffic through Trust Boris OIDC sign-in only requires running `boris tunnel 8000 --project teal-cobalt-5174` plus adding dashboard role rules:
-
-```bash
-# Optional local MCP tunnel exposing port 8000 behind Trust Boris OIDC + Tool Gating
-uv run uvicorn src.api.app:app --port 8000
-boris tunnel 8000 --project teal-cobalt-5174
-# Dashboard Tool Gating rules:
-#   role == "staff": allow parse_invoice + reconcile_meters, deny execute_sepa_payout
-#   role == "finance_admin": allow execute_sepa_payout
-```
+- **Live `boris tunnel` End-to-End MCP + Rate-Limiting Proof (`task-928`, `task-944`):**
+  - **Gateway auth & MCP execution:** Unauthenticated requests to `BORIS_AGENT_URL` returned `HTTP 401` (`"Caller credential missing or invalid"`). Authenticated calls via `boris tunnel` into `127.0.0.1:8000` (with `BORIS_LOCAL_TUNNEL_HOST` enabled) completed `initialize`, `tools/list` (`3` tools), `parse_invoice`, plus `execute_sepa_payout` (`SETTLED_AUTONOMOUSLY`, `SEPA-INV-2026-HEATING-001-36B5D125`).
+  - **Empirical `rate-limiting` findings:** Enabling `"rate-limiting": {"enabled": true}` without `config` defaulted to `"requests": 0` and passed `6/6` rapid calls with `HTTP 200`. Applying explicit `"requests": 4, "window_secs": 60` (`plan 966d0a0b-3ea8-4596-a590-00565e2d3632`) enforced real `HTTP 429` rejections (`-32000`, `retry_after` token bucket) on calls 5 and 6 as well as call 8 (call `7` passed after token refill).
+  - **Product telemetry & tunnel header findings:** Trust Boris sent `x-caller-did: anonymous`, `x-forwarded-host`, `x-gateway-trace-id`, plus remote peer IP `52.52.122.208` to localhost; `caller-authentication` and `rate-limiting` counters remained `null` in `boris status --json`, `llm-safety-shield` reported `redacted: 0.0` despite replacing names with `<PERSON>` upstream, and `429` JSON-RPC errors returned `"id": null`.

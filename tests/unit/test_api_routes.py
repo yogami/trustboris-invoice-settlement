@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from src.api.app import create_app
@@ -76,3 +77,18 @@ def test_api_mcp_malformed_json_distinct_tools_and_remote_auth(tmp_path: Path) -
         json={"jsonrpc": "2.0", "id": 12, "method": "tools/list"},
     ).json()
     assert remote_denied["result"]["tools"] == []
+
+
+def test_api_mcp_boris_proxy_host_requires_explicit_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = create_app(root_dir=tmp_path, db_path=tmp_path / "mcp_proxy.db")
+    client = TestClient(app)
+    hdrs = {
+        "x-forwarded-host": "teal-cobalt-5174.proxy-01.asp.pool.boris-md.usw1.affinidi.io",
+        "x-gateway-trace-id": "t-1",
+    }
+    denied = client.post("/mcp", headers=hdrs, json={"jsonrpc": "2.0", "id": 20, "method": "tools/list"}).json()
+    assert denied["result"]["tools"] == []
+
+    monkeypatch.setenv("BORIS_LOCAL_TUNNEL_HOST", "teal-cobalt-5174.proxy-01.asp.pool.boris-md.usw1.affinidi.io")
+    allowed = client.post("/mcp", headers=hdrs, json={"jsonrpc": "2.0", "id": 21, "method": "tools/list"}).json()
+    assert len(allowed["result"]["tools"]) == 3

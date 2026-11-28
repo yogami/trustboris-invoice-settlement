@@ -8,7 +8,11 @@
     },
     "features": {
       "rate-limiting": {
-        "enabled": true
+        "enabled": true,
+        "config": {
+          "requests": 4,
+          "window_secs": 60
+        }
       },
       "llm-safety-shield": {
         "enabled": true,

@@ -98,8 +98,17 @@ def _is_loopback_tunnel(request: Request, tunnel_flag: str) -> bool:
     return _client_host_allowed(request)
 
 
+def _has_local_proxy_trace(request: Request) -> bool:
+    allowed_host = os.environ.get("BORIS_LOCAL_TUNNEL_HOST", "").strip()
+    forwarded_host = request.headers.get("x-forwarded-host", "").strip()
+    trace_id = request.headers.get("x-gateway-trace-id", "").strip()
+    return bool(allowed_host and trace_id and secrets.compare_digest(forwarded_host, allowed_host))
+
+
 def _is_trusted_tunnel(request: Request, tunnel_flag: str, tunnel_secret: str) -> bool:
-    return _has_tunnel_secret(tunnel_secret) or _is_loopback_tunnel(request, tunnel_flag)
+    if _has_tunnel_secret(tunnel_secret) or _is_loopback_tunnel(request, tunnel_flag):
+        return True
+    return _has_local_proxy_trace(request)
 
 
 def _rpc_err_response(code: int, message: str) -> JSONResponse:
